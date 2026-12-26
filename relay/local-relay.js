@@ -17,23 +17,74 @@
 //
 // No video is decoded, stored or logged here either: messages are
 // forwarded verbatim, and the only logging is room counts.
+// Room code vs PIN are separate (see room-relay.js): the room code
+// is 8 random chars (XXXX-XXXX), the PIN is 6 digits checked by the
+// Mac. The relay sees the bytes in transit — no end-to-end encryption.
 
 import http from "node:http";
 import crypto from "node:crypto";
+import { pathToFileURL } from "node:url";
 
 const PORT = Number(process.env.PORT || 8787);
-const CODE_RE = /^\d{6}$/;
+const ROOM_RE = /^[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}$/i;
 const MAX_ROOMS = 50;
 const ROOM_TTL_MS = 10 * 60 * 1000;
-const MAX_FAILED_JOINS = 5;
+const MAX_FAILED_JOINS_PER_IP = 5;
+const FAIL_WINDOW_MS = 60 * 1000;
+const IP_BLOCK_MS = 60 * 1000;
+const MAX_REGISTERS_PER_IP = 3;
+const GLOBAL_FAIL_CAP = 200;
 const MAX_TEXT_BYTES = 64 * 1024;
 const MAX_BINARY_BYTES = 4 * 1024 * 1024;
 
 const rooms = new Map(); // code -> { host, viewer, createdAt }
-const failedJoins = new Map(); // code -> count
+const ipState = new Map(); // ip -> { failed, windowStart, blockedUntil, registers, regWindowStart }
+let globalFailed = 0;
+let globalWindowStart = Date.now();
+
+function normaliseCode(code) {
+  return String(code).replace(/-/g, "").toUpperCase();
+}
 
 function expired(room) {
+  if (room.viewer) return false;
   return Date.now() - room.createdAt > ROOM_TTL_MS;
+}
+
+function ipEntry(ip) {
+  let e = ipState.get(ip);
+  if (!e) {
+    e = { failed: 0, windowStart: Date.now(), blockedUntil: 0, registers: 0, regWindowStart: Date.now() };
+    ipState.set(ip, e);
+  }
+  return e;
+}
+
+function ipBlocked(ip) {
+  return ipEntry(ip).blockedUntil > Date.now();
+}
+
+function recordFailedJoin(peer) {
+  const now = Date.now();
+  const e = ipEntry(peer.ip);
+  if (now - e.windowStart > FAIL_WINDOW_MS) { e.failed = 0; e.windowStart = now; }
+  if (now - globalWindowStart > FAIL_WINDOW_MS) { globalFailed = 0; globalWindowStart = now; }
+  e.failed += 1;
+  peer.failedJoins += 1;
+  globalFailed += 1;
+  if (e.failed >= MAX_FAILED_JOINS_PER_IP || globalFailed >= GLOBAL_FAIL_CAP) {
+    e.blockedUntil = now + IP_BLOCK_MS;
+    return true;
+  }
+  return false;
+}
+
+function recordRegister(ip) {
+  const now = Date.now();
+  const e = ipEntry(ip);
+  if (now - e.regWindowStart > FAIL_WINDOW_MS) { e.registers = 0; e.regWindowStart = now; }
+  e.registers += 1;
+  return e.registers <= MAX_REGISTERS_PER_IP;
 }
 
 function sendText(peer, obj) {
@@ -42,9 +93,16 @@ function sendText(peer, obj) {
 
 function closePeer(peer, code, reason) {
   try {
-    sendFrame(peer.socket, 0x8, Buffer.from(String(code)));
+    // Close frame payload: 2-byte big-endian status code (RFC 6455).
+    const payload = Buffer.alloc(2);
+    payload.writeUInt16BE(code, 0);
+    sendFrame(peer.socket, 0x8, payload);
   } catch { /* already closed */ }
   try { peer.socket.destroy(); } catch { /* already closed */ }
+}
+
+function closePeerDelayed(peer, code, reason, ms = 100) {
+  setTimeout(() => closePeer(peer, code, reason), ms);
 }
 
 // --- WebSocket framing (RFC 6455, server side) ---------------------------
@@ -108,61 +166,115 @@ function handleFrame(peer, opcode, payload) {
   if (opcode === 0x9) return sendFrame(peer.socket, 0xa, payload); // ping -> pong
   if (opcode === 0xa) return; // pong, ignore
   if (opcode !== 0x1 && opcode !== 0x2) return closePeer(peer, 1002, "unknown opcode");
-  if (peer.paired) return forward(peer, opcode, payload);
+  if (peer.paired) {
+    // Paired control messages, consumed here, never forwarded.
+    if (opcode === 0x1) {
+      if (payload.length > MAX_TEXT_BYTES) return closePeer(peer, 1009, "message too large");
+      let msg = null;
+      try { msg = JSON.parse(payload.toString("utf8")); } catch { /* forward as-is */ }
+      if (msg && typeof msg === "object") {
+        if (msg.t === "kick" && peer.role === "host") return kickViewer(peer);
+        if (msg.t === "keepalive") return;
+      }
+    }
+    return forward(peer, opcode, payload);
+  }
   if (opcode !== 0x1) return; // first message must be JSON text
   let msg;
   try { msg = JSON.parse(payload.toString("utf8")); } catch { return; }
   if (!msg || typeof msg !== "object") return;
+  if (msg.t === "keepalive") return;
   if (msg.role === "host" && msg.t === "register") register(peer, msg.code);
   else if (msg.role === "viewer" && msg.t === "join") join(peer, msg.code);
 }
 
+function sweepExpiredUnpaired() {
+  for (const [code, room] of rooms) {
+    if (!room.viewer && expired(room)) rooms.delete(code);
+  }
+}
+
 function register(peer, code) {
-  if (typeof code !== "string" || !CODE_RE.test(code)) return sendText(peer, { t: "error", reason: "bad-code" });
-  const existing = rooms.get(code);
+  if (peer.role !== null) {
+    sendText(peer, { t: "error", reason: "already-registered" });
+    closePeerDelayed(peer, 1008, "already registered");
+    return;
+  }
+  if (typeof code !== "string" || !ROOM_RE.test(code)) return sendText(peer, { t: "error", reason: "bad-code" });
+  if (!recordRegister(peer.ip)) {
+    sendText(peer, { t: "error", reason: "rate-limited" });
+    closePeerDelayed(peer, 1008, "too many registrations");
+    return;
+  }
+  const roomCode = normaliseCode(code);
+  sweepExpiredUnpaired();
+  const existing = rooms.get(roomCode);
   if (existing && !expired(existing)) return sendText(peer, { t: "error", reason: "room-busy" });
-  if (existing) rooms.delete(code);
+  if (existing) rooms.delete(roomCode);
   if (rooms.size >= MAX_ROOMS) return sendText(peer, { t: "error", reason: "room-full" });
-  rooms.set(code, { host: peer, viewer: null, createdAt: Date.now() });
+  rooms.set(roomCode, { host: peer, viewer: null, createdAt: Date.now() });
   peer.role = "host";
-  peer.code = code;
-  sendText(peer, { t: "registered" });
+  peer.code = roomCode;
+  sendText(peer, { t: "registered", code: roomCode });
   console.log(`room registered (${rooms.size} live)`);
 }
 
 function join(peer, code) {
-  if (typeof code !== "string" || !CODE_RE.test(code)) return sendText(peer, { t: "error", reason: "bad-code" });
-  const room = rooms.get(code);
-  if (!room) return failedJoin(peer, code, "no-room");
+  if (peer.role !== null) {
+    sendText(peer, { t: "error", reason: "already-registered" });
+    closePeerDelayed(peer, 1008, "already registered");
+    return;
+  }
+  if (typeof code !== "string" || !ROOM_RE.test(code)) return sendText(peer, { t: "error", reason: "bad-code" });
+  if (ipBlocked(peer.ip)) {
+    sendText(peer, { t: "error", reason: "too-many-attempts" });
+    closePeerDelayed(peer, 1008, "too many attempts");
+    return;
+  }
+  const roomCode = normaliseCode(code);
+  const room = rooms.get(roomCode);
+  if (!room) return failedJoin(peer, roomCode, "no-room");
   if (expired(room)) {
-    rooms.delete(code);
-    return failedJoin(peer, code, "code-expired");
+    rooms.delete(roomCode);
+    if (room.host) sendText(room.host, { t: "code-expired" });
+    return sendText(peer, { t: "error", reason: "code-expired" });
   }
   if (room.viewer) return sendText(peer, { t: "error", reason: "room-busy" });
   room.viewer = peer;
   peer.role = "viewer";
-  peer.code = code;
+  peer.code = roomCode;
   peer.paired = true;
   room.host.paired = true;
-  failedJoins.delete(code);
   sendText(room.host, { t: "paired" });
   sendText(peer, { t: "paired" });
 }
 
 function failedJoin(peer, code, reason) {
-  const count = (failedJoins.get(code) || 0) + 1;
-  failedJoins.set(code, count);
-  if (count >= MAX_FAILED_JOINS) {
-    failedJoins.delete(code);
+  const overLimit = recordFailedJoin(peer);
+  if (overLimit) {
     sendText(peer, { t: "error", reason: "too-many-attempts" });
+    closePeerDelayed(peer, 1008, "too many attempts");
   } else {
     sendText(peer, { t: "error", reason });
   }
 }
 
+function kickViewer(hostPeer) {
+  const room = hostPeer.code ? rooms.get(hostPeer.code) : null;
+  if (!room || room.host !== hostPeer || !room.viewer) return;
+  const viewer = room.viewer;
+  room.viewer = null;
+  hostPeer.paired = false;
+  viewer.paired = false;
+  sendText(hostPeer, { t: "viewer-left" });
+  sendText(viewer, { t: "host-left" });
+  closePeerDelayed(viewer, 1000, "kicked by host");
+}
+
 function forward(peer, opcode, payload) {
   const room = peer.code ? rooms.get(peer.code) : null;
   if (!room) return;
+  if (room.host !== peer && room.viewer !== peer) return; // stale socket
   const other = peer.role === "host" ? room.viewer : room.host;
   if (!other) return;
   try { sendFrame(other.socket, opcode, payload); } catch { /* peer gone */ }
@@ -172,11 +284,16 @@ function onClose(peer) {
   if (!peer.code) return;
   const room = rooms.get(peer.code);
   if (!room) return;
-  if (peer.role === "host") {
-    if (room.viewer) sendText(room.viewer, { t: "host-left" });
+  if (room.host === peer) {
+    if (room.viewer) {
+      const viewer = room.viewer;
+      viewer.paired = false;
+      sendText(viewer, { t: "host-left" });
+      closePeerDelayed(viewer, 1000, "host left");
+    }
     rooms.delete(peer.code);
     console.log(`room closed (${rooms.size} live)`);
-  } else if (peer.role === "viewer") {
+  } else if (room.viewer === peer) {
     room.viewer = null;
     if (room.host) {
       room.host.paired = false;
@@ -215,17 +332,22 @@ server.on("upgrade", (req, socket) => {
       "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
       `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
-  const peer = { socket, role: null, code: null, paired: false, buffer: Buffer.alloc(0) };
+  const peer = { socket, role: null, code: null, paired: false, ip: socket.remoteAddress || "unknown", failedJoins: 0, buffer: Buffer.alloc(0) };
   socket.on("data", (chunk) => parseFrames(peer, chunk));
   socket.on("close", () => onClose(peer));
   socket.on("error", () => onClose(peer));
 });
 
-const isMain = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;
+const isMain = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
 if (isMain) {
   server.listen(PORT, "127.0.0.1", () => {
     console.log(`local relay listening on ws://127.0.0.1:${PORT}/ws`);
   });
+  // Graceful shutdown (test harness kills the child with SIGTERM):
+  // close the server first so in-flight sockets finish, then exit.
+  const shutdown = () => server.close(() => process.exit(0));
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
 }
 
 export { server };

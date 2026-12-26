@@ -8,7 +8,7 @@ Two ways to connect — same Mac app, same screen, same PIN:
 | Mode | Who can connect | Setup for the viewer |
 |---|---|---|
 | **LAN (v1)** | Same Wi-Fi only | Open `https://<mac-ip>:8766`, accept the self-signed cert warning once, enter the PIN |
-| **Relay (v2)** | Any Wi-Fi, anywhere | Open the public link, enter the 6-digit code. No install, no cert warning, nothing else |
+| **Relay (v2)** | Any Wi-Fi, anywhere | Open the public link, enter the room code, then the PIN. No install, no cert warning, nothing else |
 
 **No audio, no file transfer.** Screen + input only, on purpose —
 every extra feature is extra CPU, extra buffering, and extra lag.
@@ -22,19 +22,24 @@ every extra feature is extra CPU, extra buffering, and extra lag.
 > while streaming; the relay adds no CPU to either device, it only
 > forwards.
 
-## Charlotte: the 3 steps (relay mode)
+## Charlotte: the steps (relay mode)
 
 1. Open the link Luke sends you (a normal `https://` page — it looks
    like any other website, no download, no warning to click through).
-2. Type the 6-digit code shown on Luke's Mac app window.
-3. The Mac screen appears. Move the mouse, click, drag, type —
+2. Type the **room code** shown on Luke's Mac app window
+   (8 letters/digits, like `ABCD-EFGH` — it only finds the Mac).
+3. Type the **PIN** shown under it (6 digits — that is what unlocks
+   the screen; it changes every launch, and after 5 wrong guesses).
+4. The Mac screen appears. Move the mouse, click, drag, type —
    including Cmd/Ctrl shortcuts. Close the tab to end the session.
 
 That is all. No install on her laptop, any modern browser
-(Chrome / Edge / Safari 17+ — WebCodecs is required). If the code
-does not work, it has probably expired (codes live 10 minutes) or
-changed after 5 wrong guesses — ask Luke for the fresh one on his
-Mac window.
+(Chrome / Edge / Safari 17+ — WebCodecs is required). If the room
+code does not work, it has probably expired (unpaired rooms live
+10 minutes — the Mac makes a fresh one automatically) or you typed
+it wrong; 5 wrong codes from one place blocks that place for a
+minute. If the PIN does not work, ask Luke for the fresh one on his
+Mac window — the room code stays the same.
 
 ## How v2 works (relay architecture)
 
@@ -43,7 +48,7 @@ Luke's Mac (host app)                Cloudflare                 Charlotte's lapt
 ┌─────────────────────┐   wss://    ┌──────────────────────┐   wss://   ┌──────────────────┐
 │ ScreenCaptureKit    │ ───────────► │ Worker + Durable     │ ◄───────── │ Pages site       │
 │ VideoToolbox H.264  │  register   │ Object relay         │  join      │ remote.html      │
-│ (hardware encode)   │  code=PIN   │ pairs by 6-digit     │  code=PIN  │ WebCodecs decode │
+│ (hardware encode)   │  room code  │ pairs by room code,  │  room code │ WebCodecs decode │
 │ RelayClient (out)   │ ◄────────── │ code, forwards only  │ ─────────► │ (hardware)       │
 └─────────────────────┘  video+input └──────────────────────┘  video+input └──────────────────┘
 ```
@@ -54,13 +59,20 @@ Luke's Mac (host app)                Cloudflare                 Charlotte's lapt
   forwarding — ever. Either side works from any Wi-Fi, including
   school / public Wi-Fi that blocks inbound connections.
 - **The relay only forwards.** It pairs one host + one viewer by the
-  code, then passes messages through verbatim and keeps nothing.
+  room code, then passes messages through verbatim and keeps nothing.
   It never decodes, stores or logs video or input — there is no
   logging of message contents or codes anywhere in the relay code.
-- **Two gates, not one.** The relay checks the code before pairing
-  (5 wrong guesses burns that code), and the Mac *still* checks the
-  same code as its PIN before it starts streaming (`{"t":"auth"}`).
+  It does see the bytes in transit (TLS terminates at Cloudflare),
+  so there is no end-to-end encryption — see "Security" below.
+- **Two gates, not one, and they are different values.** The relay
+  checks the room code before pairing (5 failed joins from one IP
+  in a minute blocks that IP for a minute), and the Mac *still*
+  checks the separate 6-digit PIN before it starts streaming
+  (`{"t":"auth"}`). Knowing the room code alone gets you nothing.
   Video is only ever sent to a connection that passed the PIN.
+  If the connection drops, the host reconnects with backoff (up to
+  5 tries); if a viewer joins and never sends the PIN within 10 s,
+  the host kicks it. An idle host sends a keepalive every 25 s.
 - **Same message protocol.** Relay traffic is the exact v1 protocol
   (`config` / `auth` / `ping` / `pong` / `mm` / `md` / `mu` / `wh` /
   `kd` / `sk` / `kc` / `kf` + binary Annex-B H.264 frames), plus
@@ -140,19 +152,21 @@ you should see `{"ok":true,"service":"mac-remote-relay","version":"v2"}`.
 
 1. On your Mac, build the app from the `feature/remote-relay`
    branch, flip the **"From anywhere (relay)"** switch in the host
-   window, and start it. It should say "Code registered — waiting
-   for Charlotte…" and show the 6-digit code + the public link.
+   window, and start it. It should say "Room code registered —
+   waiting for Charlotte…" and show the room code + PIN + the
+   public link.
 2. On another Wi-Fi (phone hotspot is the honest test — same
-   Wi-Fi proves nothing), open the public link, enter the code.
-   The screen should appear. Move the mouse, type, try a shortcut.
+   Wi-Fi proves nothing), open the public link, enter the room
+   code, then the PIN. The screen should appear. Move the mouse,
+   type, try a shortcut (Cmd+C must copy, not type "c").
 3. Also test the wrong-code path once: a wrong code should say
-   "No Mac is waiting with that code", and 5 wrong guesses should
-   burn the code (the Mac shows a new one).
+   "No Mac is waiting with that room code", and 5 wrong guesses
+   from one place should block that place for a minute.
 
 ### 5. Test the relay without Cloudflare (optional, dev only)
 
 ```sh
-node relay/test-relay.mjs   # spawns relay/local-relay.js, 8 checks
+node relay/test-relay.mjs   # spawns relay/local-relay.js, 17 checks
 ```
 
 `relay/local-relay.js` is the same room/code protocol in plain
@@ -165,15 +179,20 @@ to the internet.
 
 - **No inbound ports, ever.** Both modes: LAN listens only on your
   local network; relay mode listens on nothing at all.
-- **Code/PIN auth, twice.** The relay pairs only on the exact
-  6-digit code, and the Mac still verifies the PIN before
-  streaming. 5 wrong guesses at the relay burns the code; 5 wrong
-  PINs at the Mac rotates it and the host re-registers under the
-  new one. Codes expire after 10 minutes with no viewer.
-- **The relay cannot watch you.** It forwards bytes and keeps
-  nothing — no video, no input, no logs of either. (It has to see
-  the bytes to forward them, like any relay; it cannot read them
-  as a picture without decoding them, and it does not.)
+- **Room code + PIN auth, twice, separate values.** The relay pairs
+  only on the exact 8-character room code, and the Mac still
+  verifies the separate 6-digit PIN before streaming. 5 failed
+  joins from one IP in a minute blocks that IP for a minute; 5
+  wrong PINs at the Mac rotates the PIN (the room code stays the
+  same — Charlotte just types the new PIN). Unpaired rooms expire
+  after 10 minutes; an active session never expires mid-stream.
+- **The relay can see the bytes, so there is no end-to-end
+  encryption.** It forwards bytes and keeps nothing — no video, no
+  input, no logs of either — but TLS terminates at Cloudflare, so
+  the relay (and Cloudflare) can see the screen and PIN bytes in
+  transit. It does not decode them into a picture, and it does not
+  store them, but do not treat the relay as private: only use it
+  with someone you trust.
 - **TLS everywhere in relay mode.** Public client is `https://`
   (Pages cert), relay socket is `wss://` (Workers cert). No
   self-signed cert on Charlotte's side at all.
@@ -214,11 +233,13 @@ Quit and relaunch the app after granting them.
 ## Run it — relay mode
 
 1. Launch the app, flip **"From anywhere (relay)"** on, and start it.
-   It shows the public link and the 6-digit code.
-2. Send Charlotte the link + the code (separately is safer — the
-   link alone is useless without the code, and the code alone is
-   useless without the link).
-3. She opens the link, types the code, and your screen appears.
+   It shows the public link, the room code and the PIN.
+2. Send Charlotte the link + the room code + the PIN (separately is
+   safer — the link alone is useless without the code, the code
+   alone is useless without the PIN, and the PIN alone is useless
+   without the code).
+3. She opens the link, types the room code, then the PIN, and your
+   screen appears.
 
 ## Run it — LAN mode (v1, still works)
 
@@ -341,8 +362,8 @@ web/
 | Black screen in the browser | Screen Recording permission — grant it, quit, relaunch |
 | Mouse moves in the browser but not on the Mac | Accessibility permission — grant it, quit, relaunch |
 | `VideoDecoder is not defined` / "Not a secure page" (LAN) | You opened `http://<ip>` — use the `https://` address from the Mac app and accept the cert warning once |
-| Relay: "No Mac is waiting with that code" | Code wrong, expired (10 min), or the Mac is not in relay mode / not running. Check the code on the Mac window |
-| Relay: "Too many wrong codes" | 5 wrong guesses burned the code — the Mac shows a new one |
+| Relay: "No Mac is waiting with that room code" | Code wrong, expired (10 min unpaired), or the Mac is not in relay mode / not running. Check the code on the Mac window |
+| Relay: "Too many wrong codes" | 5 wrong guesses from your IP blocked it for a minute — wait, then try again |
 | Relay: "Could not reach the relay" | Internet down, or the Worker URL in `remote.html` / `RelayConfig.swift` is wrong or the Worker is not deployed yet |
 | Relay: page loads but video never starts | The Mac must be in relay mode *and* the viewer must send the PIN after pairing — check the Mac window says "Streaming" |
 | Certificate warning every visit (LAN) | Expected for a self-signed cert until it is trusted; in Keychain Access you can set it to "Always Trust" |
@@ -354,12 +375,17 @@ web/
 
 v2 (relay) is built on branch `feature/remote-relay` — **not merged,
 not deployed, not verified on a real Mac.** The relay protocol was
-verified end-to-end locally (`node relay/test-relay.mjs`, 8/8 checks:
-register, wrong code, pairing, text + binary forwarding both ways,
-room-busy, host-left). The Swift code is written against the real
-ScreenCaptureKit / VideoToolbox / Network / URLSessionWebSocketTask
-APIs, but it was assembled on Linux, where Xcode cannot run. First
-real test is: deploy the Worker + Pages site, build in Xcode on the
-M2/M5, grant the two permissions, flip relay mode on, and connect
-from another Wi-Fi with the code. See `CLAUDE_REVIEW.md` for the
-v2 review pack (Claude has not reviewed v2 yet).
+verified end-to-end locally (`node relay/test-relay.mjs`, 17/17
+checks: register, wrong code, pairing, text + binary forwarding
+both ways, room-busy, viewer-left + room reuse, double-register,
+host-left + viewer socket closed, registration rate limit,
+failed-join rate limit + IP block). Claude reviewed v2 on 2026-12-26
+(chat 293a65f0, verdict: NOT ready to expose publicly — 13 must-fix,
+11 should-fix, 5 minor) and all 13 must-fix items were fixed locally
+afterwards (see `CLAUDE_REVIEW.md`, "v2 fixes" section). The Swift
+code is written against the real ScreenCaptureKit / VideoToolbox /
+Network / URLSessionWebSocketTask APIs, but it was assembled on
+Linux, where Xcode cannot run. First real test is: deploy the Worker
++ Pages site, build in Xcode on the M2/M5, grant the two permissions,
+flip relay mode on, and connect from another Wi-Fi with the room
+code + PIN.

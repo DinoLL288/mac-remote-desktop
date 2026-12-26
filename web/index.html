@@ -92,6 +92,8 @@ let keyframeRequested = false;
 let lastConfig = null;      // {codec, width, height} — decoder recovery
 let authFailed = false;
 let heldButtons = new Set(); // buttons down, so a mouseup outside the canvas still releases them
+let decoderRebuilds = 0;   // cap decoder rebuilds — a dying decoder must not rebuild forever
+let connecting = false;    // guard against double Connect (button + Enter)
 
 function b64ToBytes(b64) {
   const bin = atob(b64), out = new Uint8Array(bin.length);
@@ -111,6 +113,7 @@ function isKeyframe(data) {
 
 function makeDecoder(codec, width, height) {
   if (decoder) { try { decoder.close(); } catch (e) {} }
+  chunkEnqueueTime.clear(); // stale timestamps from the old decoder mean nothing now
   canvas.width = width; canvas.height = height;
   lastConfig = { codec, width, height };
   decoder = new VideoDecoder({
@@ -127,9 +130,17 @@ function makeDecoder(codec, width, height) {
     error(e) {
       // Decoder died (bad chunk, lost config): rebuild it from the
       // last config we got and wait for the next keyframe, instead of
-      // leaving a black screen until the user reconnects.
+      // leaving a black screen until the user reconnects — but only
+      // a few times. A decoder that keeps dying is not going to
+      // recover by rebuilding; stop and say so.
       configured = false;
       needKey = true;
+      decoderRebuilds++;
+      if (decoderRebuilds > 3) {
+        showError('Video decoder keeps failing — close this tab and reconnect.');
+        if (ws) ws.close();
+        return;
+      }
       if (lastConfig) {
         try { makeDecoder(lastConfig.codec, lastConfig.width, lastConfig.height); }
         catch (err) { showError('Video decoder error: ' + e.message); }
@@ -157,6 +168,7 @@ function requestKeyframe() {
 }
 
 function connect() {
+  if (connecting) return; // Enter + click, or double Enter, must not open two sockets
   const host = $('host').classList.contains('hidden')
     ? location.hostname : $('host').value.trim();
   if (!host) { showError('Enter your Mac\u2019s address.'); return; }
@@ -164,6 +176,7 @@ function connect() {
   if (!/^\d{6}$/.test(pin)) { showError('PIN is 6 digits.'); return; }
   showError('');
   authFailed = false;
+  connecting = true;
   $('connect').disabled = true;
   statusEl.textContent = 'Connecting…';
 
@@ -177,6 +190,7 @@ function connect() {
     statusEl.textContent = 'Connected — waiting for video…';
   };
   ws.onclose = () => {
+    connecting = false;
     statusEl.textContent = 'Disconnected';
     if (authFailed) showError('Wrong PIN — check the number on your Mac and try again.');
     $('overlay').classList.remove('hidden');
@@ -209,6 +223,7 @@ function connect() {
 
 function handleText(msg) {
   if (msg.t === 'config') {
+    decoderRebuilds = 0; // fresh stream, fresh rebuild budget
     makeDecoder(msg.codec, msg.w, msg.h);
     $('overlay').classList.add('hidden');
     canvas.focus();
@@ -314,7 +329,7 @@ window.addEventListener('keydown', e => {
   const mods = modBits(e);
   // Cmd/Ctrl/Alt + a key is a shortcut, not typing: send it by
   // keycode with the modifiers, or the Mac just gets a plain letter.
-  if ((mods & 7) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
+  if ((mods & 14) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
     send({ t: 'kc', c: CODE_KEYCODES[e.code], d: 1, f: mods });
     e.preventDefault();
     return;
@@ -328,7 +343,7 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keyup', e => {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   const mods = modBits(e);
-  if ((mods & 7) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
+  if ((mods & 14) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
     send({ t: 'kc', c: CODE_KEYCODES[e.code], d: 0, f: mods });
     return;
   }

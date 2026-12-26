@@ -228,3 +228,173 @@ first. Files:
   "Relay is slower than LAN" is a design statement, not a measurement.
 - No GitHub Actions run has happened: the release workflow is
   untested, and no release exists.
+
+---
+
+# Claude review — v2 relay (chat 293a65f0-7688-3a5e-a93e-878be61c9073, 2026-12-26)
+
+Verdict: **NOT ready to expose publicly.** 13 must-fix, 11 should-fix,
+5 minor. All 13 must-fix were fixed locally afterwards (branch
+`feature/remote-relay`, NOT pushed, NOT deployed). Nothing below has
+compiled (Xcode cannot run on Linux) and the Worker has never run on
+Cloudflare — the local relay test is the only live verification.
+
+## Must-fix — all fixed
+
+1. **Guessing effectively unlimited (room-relay.js, local-relay.js).**
+   Verified: `failedJoins` was keyed by tried code, each new guess
+   started at zero. Fixed: failed joins counted per IP
+   (`CF-Connecting-IP` in the Worker, `socket.remoteAddress` locally)
+   and globally (200 / 60 s). 5 failed joins from one IP in 60 s
+   blocks that IP for 60 s and closes the socket that hit the limit.
+   Test: 5 wrong joins → too-many-attempts + close, correct code from
+   the blocked IP refused (test-relay.mjs, relay B).
+2. **Room code WAS the PIN (HostController.startRelay).** Verified:
+   `relay.connect(url: relayURL, code: auth.pin)` and remote.html
+   sent the same value as `auth`. Fixed: separate values — room code
+   is 8 random chars (alphabet A–H, J–N, P–Z, 2–9, shown XXXX-XXXX,
+   `HostController.makeRoomCode()`), PIN stays 6 digits, checked by
+   the Mac after pairing. Protocol updated everywhere (RelayClient,
+   HostController, remote.html two inputs, both relays, README,
+   test). Charlotte now types room code, then PIN.
+3. **?relay= phishing route (remote.html).** Verified:
+   `params.get("relay") || RELAY_URL` let any crafted link point the
+   page at an attacker's relay. Fixed: ?relay= honoured only on
+   localhost / 127.0.0.1, ignored everywhere else.
+4. **One socket could fill the relay (room-relay.js register).**
+   Verified: repeat register overwrote `peer.code` and orphaned the
+   old room; 50 registers = room-full. Fixed: register/join rejected
+   with `already-registered` (+ close) when `peer.role` is already
+   set; expired unpaired rooms swept on register; registrations
+   capped at 3 per IP per 60 s (`rate-limited`).
+5. **Stale sockets could act on a new room (onClose/forward).**
+   Verified: after host-left the viewer kept `paired=true` + code,
+   and a stale host close deleted the new host's room. Fixed:
+   forward() and onClose() require `room.host === peer ||
+   room.viewer === peer`; on host-left the relay now also closes the
+   viewer socket (after a 100 ms flush delay).
+6. **stop() left authenticated=true (HostController).** Verified:
+   stop() never reset `authenticated`. Fixed: stop() calls
+   clientDisconnected() (resets authenticated, clientConnected,
+   draggingButton, RTT); "paired" also resets authenticated +
+   failedAuthAttempts, so a second viewer cannot reuse the first's auth.
+7. **LAN regression — viewer-left before auth (handleText).**
+   Verified: the first switch ran in both modes, so an unauthenticated
+   LAN client sending "viewer-left" cancelled the 10 s auth deadline.
+   Fixed: relay control messages handled only when `relayMode` is true.
+8. **Old task's failure killed the new one (RelayClient.receiveLoop).**
+   Verified: `fail(error, task: self.task)` passed the *current*
+   task, not the one that failed. Fixed: `receiveLoop(_ task:)`
+   captures its task, ignores callbacks where `task !== self.task`,
+   and passes the captured task to fail().
+9. **RelayClient data race (task/pendingBytes/didDisconnect).**
+   Verified: accessed from caller (MainActor), `queue`, and the
+   URLSession callback queue. Fixed: all access confined to `queue`
+   (connect/disconnect/isConnected via queue.sync, sends via
+   queue.async, identity checks via queue.sync in receiveLoop).
+10. **Waiting hosts silently died at 10 min (join + expired).**
+    Verified: join on an expired room deleted it with no host
+    notification. Fixed: rooms only expire while unpaired
+    (`expired()` returns false with a viewer); on an expired join
+    the host gets `{"t":"code-expired"}` and re-registers under a
+    fresh room code (PIN untouched), and the viewer gets
+    `code-expired` without it counting as a failed guess.
+11. **No relay error / recovery handling (HostController).**
+    Verified: relay `error` messages were ignored and
+    onDisconnected left isRunning true with a dead socket. Fixed:
+    `handleRelayError` (room-busy/room-full → fresh room code after
+    1 s; rate limits shown); `relayDisconnected()` reconnects with
+    backoff 2/4/8/16/30 s, up to 5 attempts, then stops with an error.
+12. **Cmd shortcuts broken (remote.html + index.html).** Verified:
+    `(mods & 7)` excluded Meta (bit 8), so Cmd+C fell through to
+    `kd` and typed "c". Fixed: `(mods & 14)` in both keydown and
+    keyup handlers, both files.
+13. **release.yml build step (xcodebuild -derivedDataPath).**
+    Verified: -derivedDataPath with -target and no shared scheme
+    fails. Fixed: `SYMROOT="$PWD/build"`, app at
+    `build/Release/MacRemoteDesktop.app`, zip + release asset paths
+    updated to match.
+
+## Should-fix (1–11) — all fixed
+
+1. Auth deadline in relay mode: "paired" now arms a 10 s deadline;
+   on expiry the host sends `{"t":"kick"}`, which the relay consumes
+   (closes the viewer, clears the room slot, tells the host
+   `viewer-left`). Room stays live for a fresh join.
+2. authfail never delivered on locked re-register: PIN rotation no
+   longer re-registers (room code is separate), so authfail goes out
+   on the same connection; the viewer closes on authfail (see 3).
+3. remote.html authfail stuck socket: authfail now closes the socket,
+   clears the PIN field, and the overlay returns for a fresh Connect.
+4. Enter duplicate sockets: `connecting` guard in both clients
+   (button + Enter / double Enter cannot open two sockets).
+5. Decoder endless rebuild cap: rebuilds capped at 3 in both clients,
+   then an error is shown and the socket is closed; the budget resets
+   on a fresh `config`.
+6. RelayClient dropped delta frames: `onDroppedFrame` callback —
+   HostController forces a keyframe (`capture.requestKeyFrame()`,
+   idempotent flag) when the relay drops a delta.
+7. Idle host keepalive: host sends `{"t":"keepalive"}` every 25 s in
+   relay mode; both relays consume it (paired and unpaired) and never
+   forward it.
+8. bindCaptureCallbacks actor isolation: checked, no code change —
+   the closures are created inside the @MainActor class, so they are
+   MainActor-isolated and calls from ScreenCapture's outputQueue hop
+   onto the main actor; the hop is serial, so config-before-frame
+   ordering holds, and sendText/sendBinary then enqueue onto the
+   transport queues. Comment added in code, including the caveat
+   that this is NOT compile-verified — the first Xcode build must
+   confirm the @MainActor closures store cleanly in ScreenCapture's
+   plain function-type properties.
+9. Worker forward size cap: paired forwarding now caps text at 64 KB
+   and binary at 4 MB (close on oversize), matching the local relay.
+10. Inaccurate claims about the Worker seeing PIN/video: corrected
+    everywhere (ContentView footer, README Security + architecture,
+    remote.html hint) — the relay sees the bytes in transit (TLS
+    terminates at Cloudflare), there is no end-to-end encryption.
+11. local-relay isMain path comparison: now
+    `pathToFileURL(process.argv[1]).href === import.meta.url`.
+
+## Minor (5) — all fixed
+
+- closePeer close code: local-relay now sends a 2-byte big-endian
+  status code (RFC 6455), not `Buffer.from(String(code))`.
+- Graceful shutdown: local-relay closes the http server on SIGTERM /
+  SIGINT before exiting (test harness kills the child with SIGTERM).
+- chunkEnqueueTime cleared in makeDecoder (both clients) — stale
+  timestamps from a dead decoder no longer skew decode timing.
+- PIN sent on 'paired' is the one captured in connect() (pinAtConnect),
+  not the current input box contents (remote.html).
+- softprops/action-gh-release pinned to commit SHA
+  3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 (v2.6.2, verified against
+  the GitHub API) instead of the floating @v2 tag.
+
+## Test results (local, 2026-12-26)
+
+`node relay/test-relay.mjs`: **17/17 passed** — register, wrong code,
+correct join/pairing, text + binary forwarding both ways, room-busy,
+viewer-left + room reuse, double-register (already-registered),
+original room still forwards after that attempt, host-left + viewer
+socket closed, 3 registrations per IP allowed, 4th rate-limited,
+5th wrong join → too-many-attempts + socket close, blocked IP cannot
+join even with the correct code.
+`node --check` passes for worker.js, room-relay.js, local-relay.js,
+test-relay.mjs and both clients' extracted scripts; release.yml
+parses as YAML; all 12 Swift files brace/paren/bracket balanced;
+pbxproj braces 60/60.
+
+## Still NOT verified — do not claim otherwise
+
+- Nothing Swift has compiled. First test is a clean Xcode build on a
+  real Mac — especially RelayClient queue.sync usage, the
+  `receiveLoop(_ task:)` identity check, HostController's kick /
+  reconnect / keepalive paths, and the ContentView room-code binding.
+- No live Cloudflare test. The Worker + Durable Object have never run
+  on Cloudflare; the 17/17 local test covers the protocol, not the
+  Cloudflare runtime (especially the DO WebSocketPair / accept()
+  pattern, setTimeout in the DO, and CF-Connecting-IP).
+- No live stream over the relay, no relay RTT or CPU % measured.
+- No GitHub Actions run has happened; the release workflow (now
+  SYMROOT-based) is untested and no release exists.
+- Rate limiting was verified against the local relay only; the
+  Worker's per-IP counting depends on CF-Connecting-IP being present.

@@ -39,11 +39,12 @@
 <div id="overlay">
   <div class="card">
     <h1>Mac Remote Desktop</h1>
-    <p id="ov-text">Enter the 6-digit code shown on the Mac.</p>
-    <input id="pin" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="••••••">
+    <p id="ov-text">Enter the room code, then the PIN — both are shown on the Mac.</p>
+    <input id="code" inputmode="text" autocomplete="off" maxlength="9" placeholder="ABCD-EFGH" style="font-size:22px;letter-spacing:4px">
+    <input id="pin" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="PIN ••••••">
     <button id="connect" type="button">Connect</button>
     <div class="err" id="err"></div>
-    <div class="hint">No install, no cert warning — just the code. It changes every time the Mac app launches, and after 5 wrong guesses.</div>
+    <div class="hint">Room code + PIN are separate: the code only finds the Mac, the PIN is what unlocks it. The relay forwards your screen and PIN — there is no end-to-end encryption, so only use it with someone you trust.</div>
   </div>
 </div>
 
@@ -68,21 +69,26 @@
  * hosted on Cloudflare Pages with a real public HTTPS cert, so it
  * is a secure context and VideoDecoder exists with no cert warning.
  * It connects OUT to the Cloudflare Worker relay (wss://), joins
- * the room with the 6-digit code, and the relay pairs it with the
+ * the room with the room code, and the relay pairs it with the
  * Mac. The Mac never listens on the internet — it connects out too.
  *
  * RELAY_URL: paste your deployed Worker URL here after deploying
  * (see README v2), e.g. "wss://mac-remote-relay.<account>.workers.dev/ws".
- * It can also be given as ?relay=wss://... in the page URL, and a
- * code can be prefilled with ?code=482910 (it only fills the box —
- * Charlotte still has to click Connect).
+ * A ?relay= URL parameter is NOT honoured (except on localhost, for
+ * local testing): a crafted link could otherwise point this page at
+ * an attacker's relay and send the room code + PIN to them.
+ * A room code can be prefilled with ?code=ABCD-EFGH (it only fills
+ * the box — Charlotte still has to click Connect, and still has to
+ * type the PIN herself).
  */
 const RELAY_URL = "";
 const params = new URLSearchParams(location.search);
-const relayURL = params.get("relay") || RELAY_URL;
+const relayParam = params.get("relay");
+const relayURL = (relayParam && (location.hostname === "localhost" || location.hostname === "127.0.0.1"))
+  ? relayParam : RELAY_URL;
 // Note: $ is defined just below; use getElementById here so this
 // runs before it. (A ?code= prefill only fills the box.)
-if (params.get("code")) document.getElementById('pin').value = params.get("code").replace(/\D/g, "").slice(0, 6);
+if (params.get("code")) document.getElementById('code').value = params.get("code").toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g, "").slice(0, 8);
 const $ = id => document.getElementById(id);
 const canvas = $('screen'), ctx = canvas.getContext('2d');
 const statusEl = $('status'), rttEl = $('rtt'), fpsEl = $('fps'),
@@ -105,6 +111,10 @@ let keyframeRequested = false;
 let lastConfig = null;      // {codec, width, height} — decoder recovery
 let authFailed = false;
 let heldButtons = new Set(); // buttons down, so a mouseup outside the canvas still releases them
+let decoderRebuilds = 0;   // cap decoder rebuilds — a dying decoder must not rebuild forever
+let connecting = false;    // guard against double Connect (button + Enter)
+let codeAtConnect = "";    // room code + PIN as typed when Connect was clicked —
+let pinAtConnect = "";     // the PIN sent on 'paired' must be that one, not whatever is in the box now
 
 function b64ToBytes(b64) {
   const bin = atob(b64), out = new Uint8Array(bin.length);
@@ -124,6 +134,7 @@ function isKeyframe(data) {
 
 function makeDecoder(codec, width, height) {
   if (decoder) { try { decoder.close(); } catch (e) {} }
+  chunkEnqueueTime.clear(); // stale timestamps from the old decoder mean nothing now
   canvas.width = width; canvas.height = height;
   lastConfig = { codec, width, height };
   decoder = new VideoDecoder({
@@ -140,9 +151,17 @@ function makeDecoder(codec, width, height) {
     error(e) {
       // Decoder died (bad chunk, lost config): rebuild it from the
       // last config we got and wait for the next keyframe, instead of
-      // leaving a black screen until the user reconnects.
+      // leaving a black screen until the user reconnects — but only
+      // a few times. A decoder that keeps dying is not going to
+      // recover by rebuilding; stop and say so.
       configured = false;
       needKey = true;
+      decoderRebuilds++;
+      if (decoderRebuilds > 3) {
+        showError('Video decoder keeps failing — close this tab and reconnect.');
+        if (ws) ws.close();
+        return;
+      }
       if (lastConfig) {
         try { makeDecoder(lastConfig.codec, lastConfig.width, lastConfig.height); }
         catch (err) { showError('Video decoder error: ' + e.message); }
@@ -170,11 +189,17 @@ function requestKeyframe() {
 }
 
 function connect() {
+  if (connecting) return; // Enter + click, or double Enter, must not open two sockets
+  const code = $('code').value.trim().toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g, "");
+  if (code.length !== 8) { showError('Room code is 8 letters/digits (e.g. ABCD-EFGH).'); return; }
   const pin = $('pin').value.trim();
-  if (!/^\d{6}$/.test(pin)) { showError('Code is 6 digits.'); return; }
+  if (!/^\d{6}$/.test(pin)) { showError('PIN is 6 digits.'); return; }
   if (!relayURL) { showError('This copy of the page has no relay address set yet — ask Luke to finish the deploy.'); return; }
   showError('');
   authFailed = false;
+  connecting = true;
+  codeAtConnect = code;
+  pinAtConnect = pin;
   $('connect').disabled = true;
   statusEl.textContent = 'Connecting…';
 
@@ -187,10 +212,11 @@ function connect() {
     connectedAt = performance.now();
     // Join the room first; the relay pairs us with the Mac, and
     // only then do we send the PIN to the Mac itself (second gate).
-    ws.send(JSON.stringify({ t: 'join', role: 'viewer', code: pin }));
+    ws.send(JSON.stringify({ t: 'join', role: 'viewer', code: codeAtConnect }));
     statusEl.textContent = 'Connected — waiting for the Mac…';
   };
   ws.onclose = () => {
+    connecting = false;
     statusEl.textContent = 'Disconnected';
     if (authFailed) showError('Wrong PIN — check the number on your Mac and try again.');
     $('overlay').classList.remove('hidden');
@@ -225,17 +251,21 @@ function handleText(msg) {
   if (msg.t === 'paired') {
     // Relay paired us with the Mac. Now send the PIN to the Mac
     // itself — the relay code check was the first gate, this is
-    // the second. The Mac only starts streaming after this passes.
-    ws.send(JSON.stringify({ t: 'auth', pin: $('pin').value.trim() }));
+    // the second. Use the PIN captured when Connect was clicked,
+    // not whatever is in the box now. The Mac only starts
+    // streaming after this passes.
+    ws.send(JSON.stringify({ t: 'auth', pin: pinAtConnect }));
     statusEl.textContent = 'Connected — waiting for video…';
   } else if (msg.t === 'error') {
     const why = {
-      'no-room': 'No Mac is waiting with that code — check the code, and that the Mac app is running in relay mode.',
+      'no-room': 'No Mac is waiting with that room code — check the code, and that the Mac app is running in relay mode.',
       'room-busy': 'Someone is already connected to that Mac.',
-      'code-expired': 'That code has expired — ask for the new one on the Mac.',
-      'too-many-attempts': 'Too many wrong codes — the Mac has made a new code. Ask for it.',
-      'bad-code': 'That code does not look right — it is 6 digits.',
+      'code-expired': 'That room code has expired — ask for the new one on the Mac.',
+      'too-many-attempts': 'Too many wrong codes — wait a minute, then ask for the code again.',
+      'bad-code': 'That room code does not look right — it is 8 letters/digits.',
       'room-full': 'The relay is full right now — try again in a minute.',
+      'already-registered': 'This connection is already registered — close the tab and open a fresh one.',
+      'rate-limited': 'Too many attempts from here — wait a minute and try again.',
     }[msg.reason] || 'The relay refused the connection.';
     showError(why);
     ws.close();
@@ -243,6 +273,7 @@ function handleText(msg) {
     showError('The Mac disconnected.');
     ws.close();
   } else if (msg.t === 'config') {
+    decoderRebuilds = 0; // fresh stream, fresh rebuild budget
     makeDecoder(msg.codec, msg.w, msg.h);
     $('overlay').classList.add('hidden');
     canvas.focus();
@@ -252,6 +283,12 @@ function handleText(msg) {
     showError(msg.locked
       ? 'Too many wrong PINs — the Mac has made a new PIN. Check the host window.'
       : 'Wrong PIN — check the number on your Mac and try again.');
+    // Close the socket: the old code left it open with no way to
+    // retry, so the viewer was stuck. Closing frees the relay room
+    // (same room code, new PIN) and the overlay comes back for a
+    // fresh Connect.
+    $('pin').value = '';
+    ws.close();
   } else if (msg.t === 'ping') {
     // Application-level pong; the host measures RTT from this.
     ws.send(JSON.stringify({ t: 'pong', ms: msg.ms }));
@@ -348,7 +385,7 @@ window.addEventListener('keydown', e => {
   const mods = modBits(e);
   // Cmd/Ctrl/Alt + a key is a shortcut, not typing: send it by
   // keycode with the modifiers, or the Mac just gets a plain letter.
-  if ((mods & 7) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
+  if ((mods & 14) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
     send({ t: 'kc', c: CODE_KEYCODES[e.code], d: 1, f: mods });
     e.preventDefault();
     return;
@@ -362,7 +399,7 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keyup', e => {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   const mods = modBits(e);
-  if ((mods & 7) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
+  if ((mods & 14) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
     send({ t: 'kc', c: CODE_KEYCODES[e.code], d: 0, f: mods });
     return;
   }
@@ -380,7 +417,7 @@ $('fs').addEventListener('click', () => {
   else document.documentElement.requestFullscreen().catch(() => {});
 });
 // Relay mode needs no host address: the relay URL is baked into
-// this page (or given as ?relay=), and the code is the only input.
+// this page, and the room code + PIN are the only inputs.
 </script>
 </body>
 </html>

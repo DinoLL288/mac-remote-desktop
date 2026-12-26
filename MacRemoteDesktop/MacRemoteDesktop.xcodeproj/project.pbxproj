@@ -16,7 +16,7 @@
 		A1B2C3D4E5F60007A1B2C3D4 /* InputInjector.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60017A1B2C3D4 /* InputInjector.swift */; };
 		A1B2C3D4E5F60008A1B2C3D4 /* Auth.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60018A1B2C3D4 /* Auth.swift */; };
 		A1B2C3D4E5F60009A1B2C3D4 /* AdaptiveController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60019A1B2C3D4 /* AdaptiveController.swift */; };
-		A1B2C3D4E5F6000FA1B2C3D4 /* TLSCertificate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60030A1B2C3D4 /* TLSCertificate.swift */; };
+		A1B2C3D4E5F60035A1B2C3D4 /* TLSCertificate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60030A1B2C3D4 /* TLSCertificate.swift */; };
 		A1B2C3D4E5F60033A1B2C3D4 /* RelayClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60031A1B2C3D4 /* RelayClient.swift */; };
 		A1B2C3D4E5F60034A1B2C3D4 /* RelayConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60032A1B2C3D4 /* RelayConfig.swift */; };
 		A1B2C3D4E5F6000AA1B2C3D4 /* index.html in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6001AA1B2C3D4 /* index.html */; };
@@ -178,7 +178,7 @@
 				A1B2C3D4E5F60007A1B2C3D4 /* InputInjector.swift in Sources */,
 				A1B2C3D4E5F60008A1B2C3D4 /* Auth.swift in Sources */,
 				A1B2C3D4E5F60009A1B2C3D4 /* AdaptiveController.swift in Sources */,
-				A1B2C3D4E5F6000FA1B2C3D4 /* TLSCertificate.swift in Sources */,
+				A1B2C3D4E5F60035A1B2C3D4 /* TLSCertificate.swift in Sources */,
 				A1B2C3D4E5F60033A1B2C3D4 /* RelayClient.swift in Sources */,
 				A1B2C3D4E5F60034A1B2C3D4 /* RelayConfig.swift in Sources */,
 			);

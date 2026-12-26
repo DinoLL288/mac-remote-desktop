@@ -9,6 +9,9 @@ import Foundation
 ///
 /// Message protocol (all client → host messages are compact JSON text):
 ///   {"t":"auth","pin":"482910"}          must be the FIRST message
+///   (relay mode: the PIN is separate from the room code — the room
+///   code only tells the relay which room to join, the PIN is the
+///   secret the Mac checks before streaming)
 ///   {"t":"mm","x":0.5,"y":0.25}          mouse move (normalised)
 ///   {"t":"mm","x":0.5,"y":0.25,"d":1}    mouse move while dragging
 ///   {"t":"md","b":0,"x":0.5,"y":0.25}    mouse down (b: 0 left, 1 right, n: click count)
@@ -49,6 +52,14 @@ final class HostController: ObservableObject {
     @Published var relayMode = false
     @Published private(set) var relayStatus = ""
     @Published private(set) var relayPaired = false
+    /// Room code for relay mode: 8 random characters (XXXX-XXXX),
+    /// generated fresh per relay start. It is NOT the PIN — it only
+    /// tells the relay which room to join. The PIN (auth.pin) is a
+    /// separate 6-digit secret, checked by the Mac after pairing.
+    @Published private(set) var roomCode = ""
+    private var relayReconnectAttempts = 0
+    private var relayReconnectWorkItem: DispatchWorkItem?
+    private var keepaliveTimer: Timer?
 
     private var auth = Auth()
     private let capture = ScreenCapture()
@@ -144,41 +155,112 @@ final class HostController: ObservableObject {
     // MARK: - Relay mode (v2)
 
     /// Outbound-only mode: connect to the Cloudflare Worker relay
-    /// and register under the PIN (the code Charlotte types). No
-    /// inbound ports, no LAN servers, no self-signed cert — the
-    /// relay has a real public TLS cert, and the public client page
-    /// is served by Cloudflare Pages.
+    /// and register under a fresh room code (NOT the PIN — the room
+    /// code only names the room, the PIN stays a separate secret
+    /// checked after pairing). No inbound ports, no LAN servers,
+    /// no self-signed cert — the relay has a real public TLS cert,
+    /// and the public client page is served by Cloudflare Pages.
     private func startRelay() {
         guard let relayURL = RelayConfig.relayURL else {
             lastError = "Relay not configured — paste your Worker URL into RelayConfig.swift (see README, v2)."
             return
         }
+        roomCode = Self.makeRoomCode()
         relayStatus = "Connecting to relay…"
         relayPaired = false
+        authenticated = false
+        failedAuthAttempts = 0
+        relayReconnectAttempts = 0
         relay.onText = { [weak self] text in
             Task { @MainActor [weak self] in self?.handleText(text) }
         }
         relay.onDisconnected = { [weak self] in
-            Task { @MainActor [weak self] in self?.clientDisconnected() }
+            Task { @MainActor [weak self] in self?.relayDisconnected() }
         }
         relay.onError = { [weak self] message in
-            Task { @MainActor [weak self] in self?.lastError = message }
+            Task { @MainActor [weak self] in
+                self?.lastError = message
+                self?.relayStatus = message
+            }
         }
-        relay.connect(url: relayURL, code: auth.pin)
+        relay.onDroppedFrame = { [weak self] in
+            // A delta the relay never got cannot be decoded by the
+            // viewer — force a keyframe so it resyncs instead of
+            // waiting for the next scheduled one (~2 s away).
+            // requestKeyFrame is lock-guarded in ScreenCapture, so
+            // it is safe to call from the relay queue via this Task.
+            Task { @MainActor [weak self] in self?.capture.requestKeyFrame() }
+        }
+        relay.connect(url: relayURL, code: roomCode)
         isRunning = true
         bindCaptureCallbacks()
         startTimers()
     }
 
-    /// Re-register under a fresh PIN after the old one was rotated
-    /// (too many wrong guesses). The old relay room is dead — its
-    /// code no longer exists — so the host must register again.
-    private func reregisterRelay() {
-        guard relayMode, let relayURL = RelayConfig.relayURL else { return }
+    /// Make a fresh room code: 8 characters from a 32-char alphabet
+    /// (no 0/O/1/I/L, so it cannot be misread), shown as XXXX-XXXX.
+    /// ~2^40 possibilities — guessing it is not the security; the
+    /// per-IP rate limit at the relay plus the separate PIN are.
+    static func makeRoomCode() -> String {
+        let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        let chars = (0..<8).map { _ in alphabet[Int.random(in: 0..<alphabet.count)] }
+        return String(chars[0..<4]) + "-" + String(chars[4..<8])
+    }
+
+    /// The relay says our room code is gone (expired on a join
+    /// attempt, or a collision): make a fresh code and register
+    /// again. The PIN is untouched — only the room name changes.
+    private func rotateRoomCodeAndRegister() {
+        guard relayMode, isRunning, let relayURL = RelayConfig.relayURL else { return }
+        roomCode = Self.makeRoomCode()
         relayPaired = false
-        relayStatus = "PIN changed — re-registering with the relay…"
-        relay.disconnect()
-        relay.connect(url: relayURL, code: auth.pin)
+        relayStatus = "Room code changed — re-registering with the relay…"
+        relay.connect(url: relayURL, code: roomCode)
+    }
+
+    /// The relay dropped the connection (network blip, relay
+    /// restart). Reconnect with backoff instead of leaving
+    /// isRunning true with a dead socket and no way back.
+    /// Re-registering under the same room code is fine: the relay
+    /// deleted the old room when the socket closed.
+    private func relayDisconnected() {
+        clientDisconnected()
+        guard relayMode, isRunning else { return }
+        relayReconnectAttempts += 1
+        if relayReconnectAttempts > 5 {
+            lastError = "Relay connection lost — stopped after 5 reconnect attempts. Start the host again."
+            relayStatus = "Connection lost"
+            stop()
+            return
+        }
+        let delay = min(2 * Int(pow(2.0, Double(relayReconnectAttempts - 1))), 30)
+        relayStatus = "Connection lost — reconnecting in \(delay)s…"
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning, self.relayMode,
+                  let relayURL = RelayConfig.relayURL else { return }
+            self.relay.connect(url: relayURL, code: self.roomCode)
+        }
+        relayReconnectWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: item)
+    }
+
+    /// A relay error message (register/join failure). Room collisions
+    /// get a fresh code; everything else is shown to the user.
+    private func handleRelayError(_ reason: String) {
+        switch reason {
+        case "room-busy", "room-full":
+            relayStatus = "Relay is busy — making a fresh room code…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.rotateRoomCodeAndRegister()
+            }
+        case "too-many-attempts", "rate-limited":
+            lastError = "Relay rate limit hit — too many wrong codes or registrations. Wait a minute, then start the host again."
+            relayStatus = "Rate limited by the relay"
+        case "bad-code":
+            lastError = "Relay refused the room code — this is a bug, the code should always be valid."
+        default:
+            relayStatus = "Relay error: \(reason)"
+        }
     }
 
     /// Send a text message over whichever transport is active.
@@ -200,6 +282,20 @@ final class HostController: ObservableObject {
     /// config and frames leave in the order the encoder produced
     /// them, with no hop to the main actor (a keyframe must never
     /// overtake its config).
+    ///
+    /// Actor isolation, checked (Claude v2 should-fix #8): these
+    /// closures are created inside this @MainActor class, so they
+    /// are MainActor-isolated — when ScreenCapture calls them from
+    /// its outputQueue, the call hops onto the main actor to run.
+    /// That hop is serial (the main actor runs one task at a time)
+    /// and outputQueue invokes the closures in order, so config
+    /// still leaves before the frame that needs it, and no mutable
+    /// state is ever touched from two threads at once. The hop
+    /// costs a little latency per frame; the alternative (a
+    /// nonisolated send path) would race the @Published state.
+    /// NOT compile-verified: Xcode cannot run here, so the first
+    /// Mac build must confirm the @MainActor closures store cleanly
+    /// in ScreenCapture's plain function-type properties.
     private func bindCaptureCallbacks() {
         capture.onConfig = { [weak self] codec, width, height in
             self?.sendText(
@@ -233,11 +329,23 @@ final class HostController: ObservableObject {
                 encoderQueueDepth = capture.isEncoding ? 1 : 0
             }
         }
+        // Relay keepalive: an idle host (no viewer yet) sends a
+        // tiny keepalive every 25 s so the relay / any middlebox
+        // does not time the socket out while it waits.
+        keepaliveTimer = Timer.scheduledTimer(withTimeInterval: 25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.relayMode else { return }
+                self.sendText(#"{"t":"keepalive"}"#)
+            }
+        }
     }
 
     func stop() {
         pingTimer?.invalidate(); pingTimer = nil
         fpsTimer?.invalidate(); fpsTimer = nil
+        keepaliveTimer?.invalidate(); keepaliveTimer = nil
+        relayReconnectWorkItem?.cancel(); relayReconnectWorkItem = nil
+        relayReconnectAttempts = 0
         authDeadline?.cancel()
         Task { await capture.stop() }
         wsServer.stop()
@@ -246,7 +354,11 @@ final class HostController: ObservableObject {
         relayPaired = false
         relayStatus = ""
         adaptive.reset()
-        clientConnected = false
+        // clientDisconnected() resets authenticated, clientConnected,
+        // draggingButton and RTT — stop() must not leave a stale
+        // authenticated=true behind, or the next start in relay mode
+        // would accept input without a PIN (must-fix #6).
+        clientDisconnected()
         isRunning = false
     }
 
@@ -261,25 +373,62 @@ final class HostController: ObservableObject {
         // paired by the relay before it ever sends the PIN), so they
         // are handled before the auth gate below — they carry no
         // video and grant nothing by themselves.
-        switch type {
-        case "registered":
-            relayStatus = "Code registered — waiting for Charlotte…"
-            return
-        case "paired":
-            relayPaired = true
-            relayStatus = "Charlotte connected — waiting for the PIN…"
-            return
-        case "viewer-left":
-            // Viewer left: the relay room stays live, so she can
-            // reconnect with the same code. Stop capture, stay
-            // registered — do not disconnect the relay.
-            relayPaired = false
-            clientDisconnected()
-            return
-        case "host-left":
-            return // the host never receives this; ignore it
-        default:
-            break
+        //
+        // Relay-only (must-fix #7): in LAN mode these types must
+        // NOT be honoured — an unauthenticated LAN client sending
+        // "viewer-left" used to cancel the 10 s auth deadline and
+        // hold the slot. In LAN mode they fall through to the auth
+        // gate below and are ignored.
+        if relayMode {
+            switch type {
+            case "registered":
+                relayReconnectAttempts = 0
+                relayStatus = "Room code registered — waiting for Charlotte…"
+                return
+            case "paired":
+                // A new viewer: auth starts over. Resetting
+                // authenticated here is what stops a second viewer
+                // reusing the first viewer's auth (must-fix #6).
+                authenticated = false
+                failedAuthAttempts = 0
+                relayPaired = true
+                relayReconnectAttempts = 0
+                relayStatus = "Charlotte connected — waiting for the PIN…"
+                // Auth deadline, relay mode (should-fix #1): the
+                // viewer has 10 s to send the PIN, then the host
+                // kicks it — the relay closes the viewer socket and
+                // the room stays live for a fresh join.
+                authDeadline?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self, self.relayMode, self.isRunning, !self.authenticated else { return }
+                    self.sendText(#"{"t":"kick"}"#)
+                }
+                authDeadline = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: item)
+                return
+            case "viewer-left":
+                // Viewer left: the relay room stays live, so she can
+                // reconnect with the same code. Stop capture, stay
+                // registered — do not disconnect the relay.
+                relayPaired = false
+                clientDisconnected()
+                return
+            case "host-left":
+                return // the host never receives this; ignore it
+            case "code-expired":
+                // Our room died while a viewer tried to join it.
+                // Make a fresh room code and re-register; the PIN
+                // is untouched, only the room name changes.
+                rotateRoomCodeAndRegister()
+                return
+            case "error":
+                if let reason = json["reason"] as? String { handleRelayError(reason) }
+                return
+            case "keepalive":
+                return
+            default:
+                break
+            }
         }
 
         // Auth gate: nothing but "auth" is honoured before the PIN.
@@ -313,12 +462,19 @@ final class HostController: ObservableObject {
                 }
                 sendText(#"{"t":"authfail","locked":\#(locked)}"#)
                 if relayMode {
-                    // In relay mode there is no LAN client to drop:
-                    // the viewer closes itself on authfail. If the
-                    // PIN rotated, the old relay room is dead — its
-                    // code no longer exists — so re-register under
-                    // the new PIN.
-                    if locked { reregisterRelay() }
+                    // In relay mode there is no LAN client to drop,
+                    // and no re-register: the room code is separate
+                    // from the PIN, so a PIN rotation does not kill
+                    // the room. The authfail message goes out on the
+                    // same relay connection (the old code
+                    // disconnected immediately, so it was never
+                    // delivered — should-fix #2), the viewer closes
+                    // itself on authfail, and the room stays live
+                    // under the same code. The new PIN is shown in
+                    // the host window; Charlotte just types it.
+                    if locked {
+                        relayStatus = "PIN changed — tell Charlotte the new PIN (same room code)"
+                    }
                 } else {
                     // Give the authfail message a moment to go out, then
                     // drop just this client — the listener keeps running.

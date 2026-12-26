@@ -1,7 +1,9 @@
 // mac-remote-relay — Cloudflare Worker entry point.
 //
-// One Durable Object ("global") holds every room: a room is just a
-// 6-digit code, and there is only ever one host + one viewer in it.
+// One Durable Object ("global") holds every room: a room is an
+// 8-character room code (XXXX-XXXX), and there is only ever one
+// host + one viewer in it. The room code is NOT the PIN — the PIN
+// is a separate 6-digit secret checked by the Mac after pairing.
 // The Worker itself does no pairing and never sees video — it only
 // routes the /ws upgrade to the Durable Object. See room-relay.js.
 //
