@@ -139,3 +139,92 @@ against the actual code before fixing — one was a false alarm.
 - WebCodecs `VideoDecoder` behaviour (keyframe handling,
   `decodeQueueSize` back-pressure) has not been exercised in a real
   browser.
+
+---
+
+# Claude review pack — v2 relay (feature/remote-relay, NOT reviewed yet)
+
+Claude reviewed v1 on 2026-12-26. v2 has NOT been reviewed — this is
+the pack for the next review. Paste each file below as text, in order,
+in a fresh Claude chat on the bot account, with the short rules block
+first. Files:
+
+1. `relay/worker.js` + `relay/room-relay.js` — Worker entry + Durable
+   Object pairing/forwarding
+2. `MacRemoteDesktop/MacRemoteDesktop/RelayClient.swift` — outbound
+   WSS client (URLSessionWebSocketTask)
+3. `MacRemoteDesktop/MacRemoteDesktop/HostController.swift` — LAN/relay
+   routing, relay control messages, PIN rotation re-register
+4. `MacRemoteDesktop/MacRemoteDesktop/RelayConfig.swift` — URLs (empty
+   placeholders, no real URL invented)
+5. `web/remote.html` — public relay client (diff vs web/index.html:
+   relay connect, join/auth flow, error reasons, no host field)
+6. `relay/local-relay.js` + `relay/test-relay.mjs` — local test relay
+   (already passing 8/8: register, wrong code, pairing, text+binary
+   forwarding both ways, room-busy, host-left)
+7. `.github/workflows/release.yml` — GitHub Actions build + release
+8. `MacRemoteDesktop/MacRemoteDesktop.xcodeproj/project.pbxproj` —
+   RelayClient/RelayConfig added; AppIcon/AccentColor settings removed
+
+## Things to check in particular
+
+1. **Durable Object WebSocket API**: is the classic `accept()` +
+   `addEventListener("message"/"close"/"error")` pattern correct for
+   a Durable Object, and does the room table survive for a whole
+   session (no hibernation)? Is `new WebSocketPair()` used right
+   (pair[0] = client, pair[1] = server)?
+2. **Pairing / auth**: can a viewer get video without the code, or
+   without the host PIN check? Can a second viewer hijack a room, or
+   a host register over an existing live room? Does a viewer leaving
+   really leave the room reusable, and a host leaving really delete it?
+3. **Brute force**: 5 wrong joins burn a code — but failedJoins is
+   keyed by code, so can an attacker burn *Luke's* code by guessing
+   wrong codes? (They would have to guess the code to burn it — check
+   the logic: failedJoin only increments for the code that was tried.
+   A wrong code increments its own counter, not the real room's.
+   Is that a hole, or is it fine because the real code is only
+   burned when someone guesses it wrong 5 times — which is the same
+   as guessing it right eventually?)
+4. **RelayClient races**: connect() calls disconnect() then creates
+   a new task — is the synchronous cancel enough? Does fail() only
+   tear down the task that actually failed? Does receiveLoop stop
+   after a failure, or can it loop on a cancelled task?
+5. **HostController routing**: do config/frames/ping/authfail go over
+   the right transport in both modes? Does `viewer-left` stop capture
+   without dropping the relay registration? Does PIN rotation in
+   relay mode re-register under the new PIN, and does the old room
+   actually die? Is there an auth deadline in relay mode, and does
+   its absence matter?
+6. **remote.html**: is the relay join → paired → auth sequence right?
+   Does the `?code=` prefill run before `$` is defined (it uses
+   getElementById — check)? Does the client close itself on
+   authfail / host-left / error? Is the codec/config handling
+   identical to the LAN client?
+7. **Security / privacy**: does the relay log or store anything?
+   Does it forward binary before pairing? Are text frames capped
+   (64 KB) and binary capped in the local relay (4 MB) — and is
+   there a binary cap in the Worker relay at all?
+8. **Release workflow**: does the xcodebuild invocation work without
+   a shared scheme (uses -target)? Is ad-hoc signing right
+   (CODE_SIGN_IDENTITY="-" + CODE_SIGNING_REQUIRED=YES)? Does
+   softprops/action-gh-release get the right tag for both triggers
+   (push tag vs workflow_dispatch input)? Does removing the
+   AppIcon/AccentColor settings break anything else in the project?
+9. **LAN regression**: is v1 LAN mode untouched in behaviour — same
+   ports, same cert flow, same PIN handling — now that its send
+   paths go through HostController.sendText/sendBinary helpers?
+
+## Known unverified items (do not treat as reviewed or tested)
+
+- Nothing Swift has compiled: Xcode cannot run on this Linux VM.
+  First test is a clean Xcode build on a real Mac — in particular
+  URLSessionWebSocketTask, the RelayClient fail() identity check,
+  and the ContentView Toggle binding ($host.relayMode).
+- No live relay test: the Worker + Durable Object have never run on
+  Cloudflare. First test is `npx wrangler deploy` + the phone-hotspot
+  test in the README. The local relay test (8/8) covers the protocol,
+  not the Cloudflare runtime.
+- No live stream over the relay, no relay RTT or CPU % measured.
+  "Relay is slower than LAN" is a design statement, not a measurement.
+- No GitHub Actions run has happened: the release workflow is
+  untested, and no release exists.

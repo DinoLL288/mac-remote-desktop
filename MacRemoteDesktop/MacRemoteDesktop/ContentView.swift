@@ -11,15 +11,31 @@ struct ContentView: View {
             Text("Mac Remote Desktop")
                 .font(.title2).bold()
 
+            Toggle("From anywhere (relay) — Charlotte on her own Wi-Fi", isOn: $host.relayMode)
+                .disabled(host.isRunning)
+                .font(.caption)
+
             if host.isRunning {
-                Group {
-                    labeled("Open in your browser", host.clientURL)
-                    Text("First visit: the browser will warn about the self-signed certificate — click Advanced → Proceed. The PIN is on this window.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    labeled("PIN (changes every launch)", host.pin)
-                        .font(.system(.title, design: .monospaced))
-                    labeled("Status", host.clientConnected ? "Connected — streaming" : "Waiting for a browser…")
+                if host.relayMode {
+                    Group {
+                        labeled("Charlotte opens this link", RelayConfig.publicClientURLString.isEmpty ? "Not set — paste the Pages URL into RelayConfig.swift" : RelayConfig.publicClientURLString)
+                        labeled("Code she types (changes every launch)", host.pin)
+                            .font(.system(.title, design: .monospaced))
+                        labeled("Status", host.clientConnected ? "Connected — streaming" : (host.relayStatus.isEmpty ? "Waiting for Charlotte…" : host.relayStatus))
+                        Text("No install for her, no cert warning — the page and the relay both use real public HTTPS. The Mac only connects out; nothing listens on it.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Group {
+                        labeled("Open in your browser", host.clientURL)
+                        Text("First visit: the browser will warn about the self-signed certificate — click Advanced → Proceed. The PIN is on this window.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        labeled("PIN (changes every launch)", host.pin)
+                            .font(.system(.title, design: .monospaced))
+                        labeled("Status", host.clientConnected ? "Connected — streaming" : "Waiting for a browser…")
+                    }
                 }
 
                 Divider()
@@ -48,7 +64,7 @@ struct ContentView: View {
             if let error = host.lastError {
                 Text(error).foregroundStyle(.red).font(.caption)
             }
-            Text("LAN only in v1. Never port-forward this to the internet — remote access comes later via Tailscale or a tunnel.")
+            Text("LAN mode: same Wi-Fi only, never port-forward it. Relay mode (v2): the Mac connects out to a Cloudflare Worker — still no port forwarding, and the relay only forwards; it never sees your password or stores video.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
