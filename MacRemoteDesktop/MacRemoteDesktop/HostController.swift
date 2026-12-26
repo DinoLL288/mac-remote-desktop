@@ -43,11 +43,18 @@ final class HostController: ObservableObject {
     @Published private(set) var framesDropped = 0
     @Published private(set) var encoderQueueDepth = 0
     @Published private(set) var lastError: String?
+    /// v2 relay mode: false = LAN (v1, this Mac serves the client),
+    /// true = relay (this Mac connects out to the Cloudflare Worker,
+    /// Charlotte opens the public client from any Wi-Fi).
+    @Published var relayMode = false
+    @Published private(set) var relayStatus = ""
+    @Published private(set) var relayPaired = false
 
     private var auth = Auth()
     private let capture = ScreenCapture()
     private let wsServer = WebSocketServer()
     private let httpServer = HttpServer()
+    private let relay = RelayClient()
     private let adaptive = AdaptiveController()
     private var pingTimer: Timer?
     private var fpsTimer: Timer?
@@ -72,6 +79,7 @@ final class HostController: ObservableObject {
 
     func start() {
         guard !isRunning else { return }
+        if relayMode { startRelay(); return }
         let lan = lanAddress()
         clientURL = "https://\(lan):\(HttpServer.port)"
 
@@ -129,20 +137,76 @@ final class HostController: ObservableObject {
             return
         }
         isRunning = true
+        bindCaptureCallbacks()
+        startTimers()
+    }
 
+    // MARK: - Relay mode (v2)
+
+    /// Outbound-only mode: connect to the Cloudflare Worker relay
+    /// and register under the PIN (the code Charlotte types). No
+    /// inbound ports, no LAN servers, no self-signed cert — the
+    /// relay has a real public TLS cert, and the public client page
+    /// is served by Cloudflare Pages.
+    private func startRelay() {
+        guard let relayURL = RelayConfig.relayURL else {
+            lastError = "Relay not configured — paste your Worker URL into RelayConfig.swift (see README, v2)."
+            return
+        }
+        relayStatus = "Connecting to relay…"
+        relayPaired = false
+        relay.onText = { [weak self] text in
+            Task { @MainActor [weak self] in self?.handleText(text) }
+        }
+        relay.onDisconnected = { [weak self] in
+            Task { @MainActor [weak self] in self?.clientDisconnected() }
+        }
+        relay.onError = { [weak self] message in
+            Task { @MainActor [weak self] in self?.lastError = message }
+        }
+        relay.connect(url: relayURL, code: auth.pin)
+        isRunning = true
+        bindCaptureCallbacks()
+        startTimers()
+    }
+
+    /// Re-register under a fresh PIN after the old one was rotated
+    /// (too many wrong guesses). The old relay room is dead — its
+    /// code no longer exists — so the host must register again.
+    private func reregisterRelay() {
+        guard relayMode, let relayURL = RelayConfig.relayURL else { return }
+        relayPaired = false
+        relayStatus = "PIN changed — re-registering with the relay…"
+        relay.disconnect()
+        relay.connect(url: relayURL, code: auth.pin)
+    }
+
+    /// Send a text message over whichever transport is active.
+    /// The capture, ping and auth code below does not know or care
+    /// whether it is talking to the LAN server or the relay.
+    private func sendText(_ text: String) {
+        if relayMode { relay.sendText(text) } else { wsServer.sendText(text) }
+    }
+
+    /// Send a binary video frame over whichever transport is active.
+    /// Both transports drop non-keyframes past their pending cap
+    /// and never send video to an unauthenticated connection.
+    private func sendBinary(_ data: Data, isKeyFrame: Bool) {
+        if relayMode { relay.sendBinary(data, isKeyFrame: isKeyFrame) }
+        else { wsServer.sendBinary(data, isKeyFrame: isKeyFrame) }
+    }
+
+    /// Wire capture → transport. Used by both LAN and relay mode:
+    /// config and frames leave in the order the encoder produced
+    /// them, with no hop to the main actor (a keyframe must never
+    /// overtake its config).
+    private func bindCaptureCallbacks() {
         capture.onConfig = { [weak self] codec, width, height in
-            // Sent straight from the encoder's output queue, in order
-            // with the frames that follow — no hop to the main actor
-            // here, or a keyframe could overtake its config.
-            self?.wsServer.sendText(
+            self?.sendText(
                 #"{"t":"config","codec":"\#(codec)","w":\#(width),"h":\#(height)}"#)
         }
         capture.onEncodedFrame = { [weak self] data, isKeyFrame in
-            // Send straight from the encoder callback queue — no hop
-            // through the main thread, no queueing on the way out.
-            // The WebSocket server drops this if the connection has
-            // not been authenticated.
-            self?.wsServer.sendBinary(data, isKeyFrame: isKeyFrame)
+            self?.sendBinary(data, isKeyFrame: isKeyFrame)
             Task { @MainActor [weak self] in self?.framesThisSecond += 1 }
         }
         capture.onError = { [weak self] error in
@@ -151,7 +215,9 @@ final class HostController: ObservableObject {
                 self?.stop()
             }
         }
+    }
 
+    private func startTimers() {
         pingTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.sendPing() }
         }
@@ -176,6 +242,9 @@ final class HostController: ObservableObject {
         Task { await capture.stop() }
         wsServer.stop()
         httpServer.stop()
+        relay.disconnect()
+        relayPaired = false
+        relayStatus = ""
         adaptive.reset()
         clientConnected = false
         isRunning = false
@@ -188,6 +257,31 @@ final class HostController: ObservableObject {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["t"] as? String else { return }
 
+        // Relay control messages arrive before auth (the viewer is
+        // paired by the relay before it ever sends the PIN), so they
+        // are handled before the auth gate below — they carry no
+        // video and grant nothing by themselves.
+        switch type {
+        case "registered":
+            relayStatus = "Code registered — waiting for Charlotte…"
+            return
+        case "paired":
+            relayPaired = true
+            relayStatus = "Charlotte connected — waiting for the PIN…"
+            return
+        case "viewer-left":
+            // Viewer left: the relay room stays live, so she can
+            // reconnect with the same code. Stop capture, stay
+            // registered — do not disconnect the relay.
+            relayPaired = false
+            clientDisconnected()
+            return
+        case "host-left":
+            return // the host never receives this; ignore it
+        default:
+            break
+        }
+
         // Auth gate: nothing but "auth" is honoured before the PIN.
         // A second "auth" after a good one is ignored, not re-checked.
         guard authenticated || type == "auth" else { return }
@@ -199,7 +293,8 @@ final class HostController: ObservableObject {
                 failedAuthAttempts = 0
                 authDeadline?.cancel()
                 clientConnected = true
-                wsServer.setAuthenticated(true)
+                relayStatus = "Streaming"
+                if !relayMode { wsServer.setAuthenticated(true) }
                 Task {
                     do { try await capture.start() }
                     catch { lastError = error.localizedDescription }
@@ -216,18 +311,27 @@ final class HostController: ObservableObject {
                     failedAuthAttempts = 0
                     locked = true
                 }
-                wsServer.sendText(#"{"t":"authfail","locked":\#(locked)}"#)
-                // Give the authfail message a moment to go out, then
-                // drop just this client — the listener keeps running.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    self?.wsServer.disconnectClient()
+                sendText(#"{"t":"authfail","locked":\#(locked)}"#)
+                if relayMode {
+                    // In relay mode there is no LAN client to drop:
+                    // the viewer closes itself on authfail. If the
+                    // PIN rotated, the old relay room is dead — its
+                    // code no longer exists — so re-register under
+                    // the new PIN.
+                    if locked { reregisterRelay() }
+                } else {
+                    // Give the authfail message a moment to go out, then
+                    // drop just this client — the listener keeps running.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                        self?.wsServer.disconnectClient()
+                    }
                 }
             }
         case "ping":
             // Client-side RTT probe: echo it straight back so the
             // browser can measure round-trip time itself.
             if let ms = json["ms"] as? Int {
-                wsServer.sendText(#"{"t":"pong","ms":\#(ms)}"#)
+                sendText(#"{"t":"pong","ms":\#(ms)}"#)
             }
         case "pong":
             // RTT is measured host-side from when the ping was sent.
@@ -291,12 +395,13 @@ final class HostController: ObservableObject {
         lastPingSentAt = Date()
         let ms = Int(Date().timeIntervalSince1970 * 1000)
         lastPingMs = ms
-        wsServer.sendText(#"{"t":"ping","ms":\#(ms)}"#)
+        sendText(#"{"t":"ping","ms":\#(ms)}"#)
     }
 
     private func clientDisconnected() {
         clientConnected = false
         authenticated = false
+        relayPaired = false
         draggingButton = nil
         authDeadline?.cancel()
         rttText = "—"
