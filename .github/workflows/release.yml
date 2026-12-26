@@ -1,0 +1,66 @@
+# Release — build the Mac app on GitHub and publish it as a download.
+#
+# Trigger: push a tag like v1.0.0, or run it manually (Actions tab →
+# Release → Run workflow) and type a tag. No signing certificates,
+# no secrets, no provisioning profile: the app is signed ad-hoc
+# (CODE_SIGN_IDENTITY="-"), which is enough to run it on Luke's own
+# Mac. Gatekeeper will complain the first time because it is not
+# notarized — right-click the app → Open, or remove the quarantine
+# flag (see README). That is expected for a personal, unsigned build.
+#
+# Build path: -derivedDataPath with -target (no shared scheme) fails
+# on xcodebuild, so the build uses SYMROOT="$PWD/build" instead and
+# the app lands in build/Release/. The release action is pinned to
+# a commit SHA (v2.6.2), not a floating tag.
+#
+# The workflow file itself cannot be pushed by the bot account (its
+# GitHub token lacks workflow scope) — Luke pushes it as DinoLL288.
+# Do NOT claim a release exists until a workflow run goes green.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v1.0.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Build (Release, ad-hoc signed)
+        run: |
+          xcodebuild \
+            -project MacRemoteDesktop/MacRemoteDesktop.xcodeproj \
+            -target MacRemoteDesktop \
+            -configuration Release \
+            SYMROOT="$PWD/build" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=YES
+          ls -la build/Release/MacRemoteDesktop.app
+
+      - name: Zip the app
+        run: |
+          cd build/Release
+          ditto -c -k --sequesterRsrc --keepParent MacRemoteDesktop.app MacRemoteDesktop-macOS.zip
+          ls -lh MacRemoteDesktop-macOS.zip
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2, pinned to commit SHA
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Mac Remote Desktop ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: build/Release/MacRemoteDesktop-macOS.zip
