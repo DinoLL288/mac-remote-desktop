@@ -14,6 +14,9 @@ struct ContentView: View {
             if host.isRunning {
                 Group {
                     labeled("Open in your browser", host.clientURL)
+                    Text("First visit: the browser will warn about the self-signed certificate — click Advanced → Proceed. The PIN is on this window.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     labeled("PIN (changes every launch)", host.pin)
                         .font(.system(.title, design: .monospaced))
                     labeled("Status", host.clientConnected ? "Connected — streaming" : "Waiting for a browser…")
@@ -42,6 +45,9 @@ struct ContentView: View {
             }
 
             Spacer()
+            if let error = host.lastError {
+                Text(error).foregroundStyle(.red).font(.caption)
+            }
             Text("LAN only in v1. Never port-forward this to the internet — remote access comes later via Tailscale or a tunnel.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

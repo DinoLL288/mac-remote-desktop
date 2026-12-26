@@ -14,7 +14,7 @@
   #bar button { margin-left: auto; background: #333; color: #eee; border: 1px solid #555; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
   #bar button:hover { background: #444; }
   #overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.85); z-index: 10; }
-  #overlay .card { background: #222; border: 1px solid #444; border-radius: 12px; padding: 28px; width: 320px; text-align: center; }
+  #overlay .card { background: #222; border: 1px solid #444; border-radius: 12px; padding: 28px; width: 340px; text-align: center; }
   #overlay h1 { font-size: 18px; margin-bottom: 8px; }
   #overlay p { color: #aaa; margin-bottom: 16px; }
   #overlay input { width: 100%; font-size: 28px; letter-spacing: 8px; text-align: center; padding: 8px; border-radius: 8px; border: 1px solid #555; background: #111; color: #fff; margin-bottom: 12px; }
@@ -57,17 +57,28 @@
  * - WebCodecs VideoDecoder with hardware acceleration: frames go
  *   straight to canvas, no <video> / MSE buffering delay.
  * - No frame queueing on our side either: if the decoder already has
- *   >5 chunks queued, non-keyframes are dropped, not buffered.
+ *   >5 chunks queued, non-keyframes are dropped, not buffered — and
+ *   after a drop we wait for the next keyframe (a delta that follows
+ *   a dropped delta cannot be decoded) and ask the host for one.
  * - One WebSocket for everything: video (binary) + input (compact
  *   JSON) + ping/pong. Mouse moves are coalesced to one per animation
  *   frame — sending every mousemove event would flood the socket.
+ *
+ * Secure context: VideoDecoder only exists on https:// (or
+ * http://localhost). The host serves https:// with a self-signed
+ * cert, so this page is loaded over https:// and the socket is wss://.
+ * If this page is ever opened over plain http:// on a LAN IP,
+ * VideoDecoder is undefined and the overlay says so plainly.
  */
 const $ = id => document.getElementById(id);
 const canvas = $('screen'), ctx = canvas.getContext('2d');
 const statusEl = $('status'), rttEl = $('rtt'), fpsEl = $('fps'),
       bitrateEl = $('bitrate'), decEl = $('dec');
 
-if (!('VideoDecoder' in window)) {
+if (!window.isSecureContext) {
+  $('ov-text').textContent = 'Not a secure page — video cannot start. Open it as https://<mac-ip>:8766 (accept the certificate warning once) or as http://localhost:8766 on the Mac itself.';
+  $('connect').disabled = true;
+} else if (!('VideoDecoder' in window)) {
   $('ov-text').textContent = 'This browser cannot do WebCodecs video decoding. Use Chrome, Edge, or Safari 17+.';
   $('connect').disabled = true;
 }
@@ -76,6 +87,11 @@ let ws = null, decoder = null, configured = false;
 let bytesThisSecond = 0, framesThisSecond = 0, decodeMsTotal = 0, decodeCount = 0;
 let lastMouse = null, mouseScheduled = false;
 let connectedAt = 0;
+let needKey = true;          // true until the next keyframe arrives
+let keyframeRequested = false;
+let lastConfig = null;      // {codec, width, height} — decoder recovery
+let authFailed = false;
+let heldButtons = new Set(); // buttons down, so a mouseup outside the canvas still releases them
 
 function b64ToBytes(b64) {
   const bin = atob(b64), out = new Uint8Array(bin.length);
@@ -93,9 +109,10 @@ function isKeyframe(data) {
   return false;
 }
 
-function makeDecoder(codec, avcc, width, height) {
+function makeDecoder(codec, width, height) {
   if (decoder) { try { decoder.close(); } catch (e) {} }
   canvas.width = width; canvas.height = height;
+  lastConfig = { codec, width, height };
   decoder = new VideoDecoder({
     output(frame) {
       // Draw immediately; close the frame so its GPU memory is freed.
@@ -107,15 +124,37 @@ function makeDecoder(codec, avcc, width, height) {
       decodeCount++;
       chunkEnqueueTime.delete(t0);
     },
-    error(e) { showError('Video decoder error: ' + e.message); },
+    error(e) {
+      // Decoder died (bad chunk, lost config): rebuild it from the
+      // last config we got and wait for the next keyframe, instead of
+      // leaving a black screen until the user reconnects.
+      configured = false;
+      needKey = true;
+      if (lastConfig) {
+        try { makeDecoder(lastConfig.codec, lastConfig.width, lastConfig.height); }
+        catch (err) { showError('Video decoder error: ' + e.message); }
+      } else {
+        showError('Video decoder error: ' + e.message);
+      }
+    },
   });
-  decoder.configure({ codec, description: avcc, optimizeForLatency: true });
+  // No `description`: the host sends Annex-B, and a description would
+  // tell WebCodecs to expect length-prefixed AVC instead.
+  decoder.configure({ codec, optimizeForLatency: true });
   configured = true;
+  needKey = true;
 }
 
 // chunk timestamp -> performance.now() when it was enqueued, for decode timing.
 const chunkEnqueueTime = new Map();
 let chunkTimestamp = 0;
+
+function requestKeyframe() {
+  if (keyframeRequested) return;
+  keyframeRequested = true;
+  send({ t: 'kf' });
+  setTimeout(() => { keyframeRequested = false; }, 1000);
+}
 
 function connect() {
   const host = $('host').classList.contains('hidden')
@@ -124,10 +163,12 @@ function connect() {
   const pin = $('pin').value.trim();
   if (!/^\d{6}$/.test(pin)) { showError('PIN is 6 digits.'); return; }
   showError('');
+  authFailed = false;
   $('connect').disabled = true;
   statusEl.textContent = 'Connecting…';
 
-  ws = new WebSocket('ws://' + host + ':8765');
+  const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  ws = new WebSocket(scheme + host + ':8765');
   ws.binaryType = 'arraybuffer';
 
   ws.onopen = () => {
@@ -137,6 +178,7 @@ function connect() {
   };
   ws.onclose = () => {
     statusEl.textContent = 'Disconnected';
+    if (authFailed) showError('Wrong PIN — check the number on your Mac and try again.');
     $('overlay').classList.remove('hidden');
     $('connect').disabled = false;
     if (decoder) { try { decoder.close(); } catch (e) {} decoder = null; configured = false; }
@@ -147,13 +189,18 @@ function connect() {
     const data = new Uint8Array(ev.data);
     bytesThisSecond += data.byteLength;
     if (!configured || !decoder || decoder.state !== 'configured') return;
+    const key = isKeyframe(data);
+    if (key) needKey = false;
+    // After a dropped frame, deltas reference a frame we never
+    // decoded — discard them until the next keyframe.
+    if (needKey && !key) { requestKeyframe(); return; }
     // Back-pressure: drop non-keyframes instead of queueing them.
-    if (decoder.decodeQueueSize > 5 && !isKeyframe(data)) return;
+    if (decoder.decodeQueueSize > 5 && !key) { needKey = true; requestKeyframe(); return; }
     const ts = chunkTimestamp++;
     chunkEnqueueTime.set(ts, performance.now());
     try {
       decoder.decode(new EncodedVideoChunk({
-        type: isKeyframe(data) ? 'key' : 'delta',
+        type: key ? 'key' : 'delta',
         timestamp: ts, data,
       }));
     } catch (e) { /* a corrupt chunk must not kill the stream */ }
@@ -162,10 +209,15 @@ function connect() {
 
 function handleText(msg) {
   if (msg.t === 'config') {
-    makeDecoder(msg.codec, b64ToBytes(msg.avcc), msg.w, msg.h);
+    makeDecoder(msg.codec, msg.w, msg.h);
     $('overlay').classList.add('hidden');
     canvas.focus();
     statusEl.textContent = 'Streaming';
+  } else if (msg.t === 'authfail') {
+    authFailed = true;
+    showError(msg.locked
+      ? 'Too many wrong PINs — the Mac has made a new PIN. Check the host window.'
+      : 'Wrong PIN — check the number on your Mac and try again.');
   } else if (msg.t === 'ping') {
     // Application-level pong; the host measures RTT from this.
     ws.send(JSON.stringify({ t: 'pong', ms: msg.ms }));
@@ -187,10 +239,16 @@ setInterval(() => {
 }, 1000);
 
 // --- input: normalised coordinates, compact JSON ---------------------------
+// object-fit: contain letterboxes the video inside the canvas, so
+// normalise against the *drawn* video rectangle, not the whole canvas
+// — otherwise clicks land off to the side on a wide/tall screen.
 function normPos(e) {
   const r = canvas.getBoundingClientRect();
-  return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
-           y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) };
+  const scale = Math.min(r.width / canvas.width, r.height / canvas.height);
+  const drawnW = canvas.width * scale, drawnH = canvas.height * scale;
+  const left = r.left + (r.width - drawnW) / 2, top = r.top + (r.height - drawnH) / 2;
+  return { x: Math.min(1, Math.max(0, (e.clientX - left) / drawnW)),
+           y: Math.min(1, Math.max(0, (e.clientY - top) / drawnH)) };
 }
 function send(obj) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
 
@@ -200,42 +258,82 @@ canvas.addEventListener('mousemove', e => {
   mouseScheduled = true;
   requestAnimationFrame(() => {
     mouseScheduled = false;
-    if (lastMouse) send({ t: 'mm', x: +lastMouse.x.toFixed(4), y: +lastMouse.y.toFixed(4) });
+    if (lastMouse) send({ t: 'mm', x: +lastMouse.x.toFixed(4), y: +lastMouse.y.toFixed(4), d: heldButtons.size ? 1 : 0 });
   });
 });
 canvas.addEventListener('mousedown', e => {
   const p = normPos(e);
-  send({ t: 'md', b: e.button === 2 ? 1 : 0, x: p.x, y: p.y });
+  heldButtons.add(e.button);
+  send({ t: 'md', b: e.button === 2 ? 1 : 0, x: p.x, y: p.y, n: e.detail || 1 });
   e.preventDefault();
 });
+function releaseButton(button) {
+  if (!heldButtons.has(button)) return;
+  heldButtons.delete(button);
+  const p = lastMouse || { x: 0.5, y: 0.5 };
+  send({ t: 'mu', b: button === 2 ? 1 : 0, x: p.x, y: p.y });
+}
 canvas.addEventListener('mouseup', e => {
   const p = normPos(e);
-  send({ t: 'mu', b: e.button === 2 ? 1 : 0, x: p.x, y: p.y });
+  heldButtons.delete(e.button);
+  send({ t: 'mu', b: e.button === 2 ? 1 : 0, x: p.x, y: p.y, n: e.detail || 1 });
 });
+// A mouseup outside the canvas (or the window losing focus) must
+// still release the button, or the Mac thinks it is held forever.
+window.addEventListener('mouseup', e => releaseButton(e.button));
+window.addEventListener('blur', () => { [...heldButtons].forEach(releaseButton); });
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 canvas.addEventListener('wheel', e => {
   send({ t: 'wh', d: Math.sign(e.deltaY) });
   e.preventDefault();
 }, { passive: false });
 
-// macOS virtual keycodes for special keys (KeyboardEvent.code → keycode).
+// macOS virtual keycodes for special keys and shortcuts
+// (KeyboardEvent.code → keycode).
 const SPECIAL = {
   Enter: 36, Tab: 48, Escape: 53, Backspace: 51, Delete: 117,
   ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126,
   Home: 115, End: 119, PageUp: 116, PageDown: 121,
 };
+const CODE_KEYCODES = {
+  KeyA: 0, KeyS: 1, KeyD: 2, KeyF: 3, KeyH: 4, KeyG: 5, KeyZ: 6, KeyX: 7,
+  KeyC: 8, KeyV: 9, KeyB: 11, KeyQ: 12, KeyW: 13, KeyE: 14, KeyR: 15,
+  KeyY: 16, KeyT: 17, Digit1: 18, Digit2: 19, Digit3: 20, Digit4: 21,
+  Digit6: 22, Digit5: 23, Equal: 24, Digit9: 25, Digit7: 26, Minus: 27,
+  Digit8: 28, Digit0: 29, BracketRight: 30, KeyO: 31, KeyU: 32,
+  BracketLeft: 33, KeyI: 34, KeyP: 35, KeyL: 37, KeyJ: 38, Quote: 39,
+  KeyK: 40, Semicolon: 41, Backslash: 42, Comma: 43, Slash: 44,
+  KeyN: 45, KeyM: 46, Period: 47, Space: 49, Backquote: 50,
+};
+// Modifier bits the host understands: 1 Shift, 2 Ctrl, 4 Alt, 8 Cmd.
+function modBits(e) {
+  return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+}
 window.addEventListener('keydown', e => {
   if (!ws || ws.readyState !== WebSocket.OPEN || $('overlay').classList.contains('hidden') === false) return;
+  const mods = modBits(e);
+  // Cmd/Ctrl/Alt + a key is a shortcut, not typing: send it by
+  // keycode with the modifiers, or the Mac just gets a plain letter.
+  if ((mods & 7) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
+    send({ t: 'kc', c: CODE_KEYCODES[e.code], d: 1, f: mods });
+    e.preventDefault();
+    return;
+  }
   if (e.key.length === 1) { send({ t: 'kd', k: e.key }); }
   else if (SPECIAL[e.code] !== undefined || SPECIAL[e.key] !== undefined) {
-    send({ t: 'sk', c: SPECIAL[e.code] ?? SPECIAL[e.key], d: 1 });
+    send({ t: 'sk', c: SPECIAL[e.code] ?? SPECIAL[e.key], d: 1, f: mods });
   } else return;
   if (['Tab', 'Enter', ' '].includes(e.key)) e.preventDefault();
 });
 window.addEventListener('keyup', e => {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const mods = modBits(e);
+  if ((mods & 7) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
+    send({ t: 'kc', c: CODE_KEYCODES[e.code], d: 0, f: mods });
+    return;
+  }
   if (SPECIAL[e.code] !== undefined || SPECIAL[e.key] !== undefined) {
-    send({ t: 'sk', c: SPECIAL[e.code] ?? SPECIAL[e.key], d: 0 });
+    send({ t: 'sk', c: SPECIAL[e.code] ?? SPECIAL[e.key], d: 0, f: mods });
   }
 });
 

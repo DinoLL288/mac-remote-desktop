@@ -1,23 +1,33 @@
 import Foundation
 import Network
 
-/// Tiny HTTP server that serves exactly one file: the browser client.
+/// Tiny HTTP(S) server that serves exactly one file: the browser client.
 ///
 /// The host serves `web/index.html` on port 8766 so the user just opens
-/// `http://<mac-ip>:8766` in a browser — no separate web server, no
+/// `https://<mac-ip>:8766` in a browser — no separate web server, no
 /// file to copy by hand, no build step. It serves nothing else: any
 /// other path gets a 404, and there is no directory listing.
 ///
 /// Keep-alive is off and each response closes the connection — this
 /// server handles a handful of requests at launch, not sustained load.
+///
+/// HTTPS (Claude review fix): the page must be a secure context for
+/// WebCodecs `VideoDecoder` to exist at all on a LAN IP, so this
+/// listener uses the same self-signed identity as the WebSocket
+/// server when `tlsParameters` is set. Plain HTTP is only a
+/// fallback when no cert could be made (localhost still works then).
 final class HttpServer {
     static let port: NWEndpoint.Port = 8766
+
+    /// TLS parameters from TLSCertificate, if the host made a cert.
+    var tlsParameters: NWParameters?
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "dev.macremote.http", qos: .utility)
 
     func start() throws {
-        let listener = try NWListener(using: .tcp, on: Self.port)
+        let params = tlsParameters ?? NWParameters.tcp
+        let listener = try NWListener(using: params, on: Self.port)
         self.listener = listener
         listener.newConnectionHandler = { [weak self] conn in
             conn.start(queue: self?.queue ?? .main)

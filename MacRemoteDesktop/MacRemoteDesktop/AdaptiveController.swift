@@ -20,6 +20,13 @@ final class AdaptiveController {
         String(format: "%.1f Mbps", Double(bitrate) / 1_000_000)
     }
 
+    /// Back to the top of the ladder for a new session — a bad
+    /// network last time must not leave the next stream blurry.
+    func reset() {
+        level = 0
+        goodSamples = 0
+    }
+
     /// Feed one RTT sample (seconds). Called once a second from the
     /// ping/pong loop in HostController.
     /// - Returns: the new bitrate, or nil if the ladder did not move.

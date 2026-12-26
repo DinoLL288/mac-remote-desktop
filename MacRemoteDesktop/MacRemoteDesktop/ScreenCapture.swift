@@ -11,47 +11,118 @@ import VideoToolbox
 /// 1. **No software encode.** The compression session requires
 ///    hardware acceleration; if it cannot be created, capture fails
 ///    loudly instead of silently burning CPU.
-/// 2. **Drop, don't queue.** `SCStreamConfiguration.queueDepth = 2`
-///    and the encoder drops a frame while the previous one is still
-///    in flight (`isEncoding` flag). A queued frame is a late frame.
+/// 2. **Drop, don't queue.** `SCStreamConfiguration.queueDepth = 3`
+///    (the minimum ScreenCaptureKit allows) and the encoder drops a
+///    frame while the previous one is still in flight (`isEncoding`
+///    flag). A queued frame is a late frame.
 /// 3. **30 fps cap.** Remote desktop does not need 60 fps, and
 ///    halving the frame rate roughly halves the encode + network load.
+///
+/// Ordering guarantee (Claude review fix): the encoder callback
+/// marshals config + frames onto one serial `outputQueue`, in order,
+/// so the browser always gets the `config` message before the first
+/// frame that needs it. The old code hopped `onConfig` to the main
+/// actor while frames went straight out, so a keyframe could arrive
+/// before its config.
+///
+/// The stream is Annex-B, with SPS/PPS prepended to every keyframe,
+/// so the browser's WebCodecs decoder needs no out-of-band avcC
+/// record at all (the old avcC was also wrong: it wrote one SPS and
+/// one PPS while the counts it reported were totals). `onConfig`
+/// now carries only the codec string, built from the SPS.
 final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
     static let maxFPS = 30
 
-    /// Called on the encoder callback queue with one complete
-    /// Annex-B H.264 access unit. `isKeyFrame` is true for IDR frames.
+    /// Called on `outputQueue` with one complete Annex-B H.264 access
+    /// unit. `isKeyFrame` is true for IDR frames.
     var onEncodedFrame: ((Data, Bool) -> Void)?
-    /// Called once, before the first frame, with the avcC box the
-    /// browser needs to configure its WebCodecs VideoDecoder.
-    var onConfig: ((Data, Int, Int) -> Void)?
+    /// Called once per session, on `outputQueue`, before the first
+    /// frame, with the codec string (e.g. "avc1.640028") and the
+    /// frame size in pixels.
+    var onConfig: ((String, Int, Int) -> Void)?
     var onError: ((Error) -> Void)?
 
     private var stream: SCStream?
-    private var compressionSession: VTCompressionSession?
-    private(set) var isEncoding = false
-    private var configSent = false
-    private var frameCount = 0
-    private(set) var framesDropped = 0
+    private var capturedDisplayID: CGDirectDisplayID = CGMainDisplayID()
+
+    /// Bounds of the captured display, in Quartz coordinates
+    /// (origin top-left). This is what mouse input is mapped against —
+    /// never `NSScreen.main?.frame`, which is Cocoa coordinates
+    /// (origin bottom-left) and may not be the captured display.
+    var displayBounds: CGRect { CGDisplayBounds(capturedDisplayID) }
+
+    // All mutable encoder state is guarded by one lock: it is touched
+    // from the capture queue, the encode queue, the VideoToolbox
+    // callback queue and the main actor.
+    private let stateLock = NSLock()
+    private var _compressionSession: VTCompressionSession?
+    private var _isEncoding = false
+    private var _configSent = false
+    private var _framesDropped = 0
+    private var _forceKeyFrame = false
+
+    private func locked<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
+    }
+
+    private var compressionSession: VTCompressionSession? {
+        get { locked { _compressionSession } }
+        set { locked { _compressionSession = newValue } }
+    }
+    var isEncoding: Bool {
+        get { locked { _isEncoding } }
+        set { locked { _isEncoding = newValue } }
+    }
+    private var configSent: Bool {
+        get { locked { _configSent } }
+        set { locked { _configSent = newValue } }
+    }
+    var framesDropped: Int {
+        get { locked { _framesDropped } }
+        set { locked { _framesDropped = newValue } }
+    }
+    private var forceKeyFrame: Bool {
+        get { locked { _forceKeyFrame } }
+        set { locked { _forceKeyFrame = newValue } }
+    }
 
     private let captureQueue = DispatchQueue(label: "dev.macremote.capture", qos: .userInteractive)
     private let encodeQueue = DispatchQueue(label: "dev.macremote.encode", qos: .userInteractive)
+    private let outputQueue = DispatchQueue(label: "dev.macremote.output", qos: .userInteractive)
+
+    /// Ask the encoder to make the next frame a keyframe (the browser
+    /// asks for this after it drops a frame and can no longer decode
+    /// deltas).
+    func requestKeyFrame() { forceKeyFrame = true }
 
     /// Starts capture of the main display. Throws if ScreenCaptureKit
     /// or the hardware encoder cannot be set up.
+    ///
+    /// The compression session is created *before* capture starts:
+    /// starting capture first let an early frame set `isEncoding`
+    /// while the session was still nil, stalling the encoder forever.
     func start() async throws {
         let content = try await SCShareableContent.current
         guard let display = content.displays.first else {
             throw CaptureError.noDisplay
         }
+        capturedDisplayID = display.displayID
         let width = display.width, height = display.height
+
+        // Encoder first, capture second (see above).
+        try makeCompressionSession(width: width, height: height)
+        configSent = false
+        framesDropped = 0
+        isEncoding = false
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         var config = SCStreamConfiguration()
         config.width = width
         config.height = height
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(Self.maxFPS))
-        config.queueDepth = 2                 // drop, don't queue
+        config.queueDepth = 3                 // minimum allowed; drop, don't queue
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.showsCursor = true
         config.scalesToFit = false
@@ -60,8 +131,6 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         self.stream = stream
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
         try await stream.startCapture()
-
-        try makeCompressionSession(width: width, height: height)
     }
 
     func stop() async {
@@ -70,6 +139,8 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         if let session = compressionSession { VTCompressionSessionInvalidate(session) }
         compressionSession = nil
         isEncoding = false
+        configSent = false
+        forceKeyFrame = false
     }
 
     // MARK: - SCStreamOutput
@@ -81,15 +152,28 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         // previous frame, this frame is already stale — skip it.
         guard !isEncoding else { framesDropped += 1; return }
         isEncoding = true
-        frameCount += 1
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let session = compressionSession
+        // Capture the force-keyframe flag now, on this queue, so a
+        // request cannot be applied to the wrong frame.
+        let force = forceKeyFrame
+        if force { forceKeyFrame = false }
         encodeQueue.async { [weak self] in
-            guard let self, let session else { return }
+            guard let self else { return }
+            guard let session else {
+                // Session went away mid-flight: clear the flag, or
+                // every later frame is dropped forever.
+                self.isEncoding = false
+                return
+            }
+            var frameProperties: CFDictionary?
+            if force {
+                frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame as String: kCFBooleanTrue] as CFDictionary
+            }
             let status = VTCompressionSessionEncodeFrame(
                 session, imageBuffer: pixelBuffer,
                 presentationTimeStamp: pts, duration: .invalid,
-                frameProperties: nil, sourceFrameRefcon: nil,
+                frameProperties: frameProperties, sourceFrameRefcon: nil,
                 infoFlagsOut: nil)
             if status != noErr {
                 self.isEncoding = false
@@ -116,25 +200,35 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
             ] as CFDictionary,
             imageBufferAttributes: nil, compressedDataAllocator: nil,
             outputCallback: { refcon, _, status, _, sampleBuffer in
-                guard let refcon, status == noErr, let sampleBuffer else { return }
-                Unmanaged<ScreenCapture>.fromOpaque(refcon).takeUnretainedValue()
-                    .handleEncoded(sampleBuffer: sampleBuffer)
+                guard let refcon else { return }
+                let capture = Unmanaged<ScreenCapture>.fromOpaque(refcon).takeUnretainedValue()
+                if status != noErr || sampleBuffer == nil {
+                    // The callback returns without a frame: clear the
+                    // in-flight flag here, or the encoder stalls.
+                    capture.isEncoding = false
+                    if status != noErr { capture.onError?(CaptureError.encodeFailed(status)) }
+                    return
+                }
+                capture.handleEncoded(sampleBuffer: sampleBuffer!)
             },
             refcon: Unmanaged.passUnretained(self).toOpaque(),
             compressionSessionOut: &session)
         guard status == noErr, let session else { throw CaptureError.encoderUnavailable(status) }
 
         // Real-time mode: the encoder optimises for latency, not for
-        // squeezing the last byte out of each frame.
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: true)
+        // squeezing the last byte out of each frame. (kCFBooleanTrue,
+        // not a Swift Bool: VideoToolbox expects a CFBoolean here.)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
                              value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
                              value: AdaptiveController.ladder[0])
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
                              value: Self.maxFPS * 2)   // keyframe every ~2 s
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                             value: 2.0)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering,
-                             value: false)              // B-frames add latency
+                             value: kCFBooleanFalse)    // B-frames add latency
         VTCompressionSessionPrepareToEncodeFrames(session)
         compressionSession = session
     }
@@ -147,73 +241,62 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
                              value: bitsPerSecond)
     }
 
+    /// VideoToolbox callback → serial output queue, so config and
+    /// frames leave in the order they were produced.
     private func handleEncoded(sampleBuffer: CMSampleBuffer) {
-        defer { isEncoding = false }
-        guard let dataBuffer = sampleBuffer.dataBuffer else { return }
-        let isKeyFrame: Bool = {
-            guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
-                  let first = attachments.first else { return false }
-            return first[kCMSampleAttachmentKey_NotSync] as? Bool != true
-        }()
+        outputQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.isEncoding = false }
+            guard let dataBuffer = sampleBuffer.dataBuffer else { return }
+            let isKeyFrame: Bool = {
+                guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+                      let first = attachments.first else { return false }
+                return first[kCMSampleAttachmentKey_NotSync] as? Bool != true
+            }()
 
-        // Send the avcC config once, before the first frame, so the
-        // browser can configure WebCodecs before decoding anything.
-        if !configSent, let format = CMSampleBufferGetFormatDescription(sampleBuffer),
-           let avcc = Self.avcc(from: format) {
-            configSent = true
-            onConfig?(avcc, Int(format.dimensions.width), Int(format.dimensions.height))
+            let format = CMSampleBufferGetFormatDescription(sampleBuffer)
+            // Send the config once, before the first frame, so the
+            // browser can configure WebCodecs before decoding anything.
+            if !configSent, let format, let codec = Self.codecString(from: format) {
+                configSent = true
+                onConfig?(codec, Int(format.dimensions.width), Int(format.dimensions.height))
+            }
+
+            // VideoToolbox emits length-prefixed NALs (4-byte
+            // big-endian length, then the NAL). Browsers / WebCodecs
+            // want Annex-B (00 00 00 01 start code). Convert in place.
+            guard let annexB = Self.annexB(from: dataBuffer, isKeyFrame: isKeyFrame, format: format) else { return }
+            onEncodedFrame?(annexB, isKeyFrame)
         }
-
-        // VideoToolbox emits length-prefixed NALs (4-byte big-endian
-        // length, then the NAL). Browsers / WebCodecs want Annex-B
-        // (00 00 00 01 start code). Convert in place, no copies beyond
-        // the one Data we hand to the socket.
-        guard let annexB = Self.annexB(from: dataBuffer, isKeyFrame: isKeyFrame,
-                                       format: CMSampleBufferGetFormatDescription(sampleBuffer)) else { return }
-        onEncodedFrame?(annexB, isKeyFrame)
     }
 
-    /// Builds an avcC box (ISO 14496-15 §5.2.4.1.1) from the SPS/PPS
-    /// in the format description, for WebCodecs `VideoDecoder.configure`.
-    private static func avcc(from format: CMVideoFormatDescription) -> Data? {
+    /// "avc1.640028" etc., built from the SPS profile / compatibility /
+    /// level bytes — never a hardcoded level the encoder may not use.
+    private static func codecString(from format: CMVideoFormatDescription) -> String? {
         var sps: UnsafePointer<UInt8>?, spsSize = 0, spsCount = 0
-        var pps: UnsafePointer<UInt8>?, ppsSize = 0, ppsCount = 0
         guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: 0,
             parameterSetPointerOut: &sps, parameterSetSizeOut: &spsSize,
             parameterSetCountOut: &spsCount, nalUnitHeaderLengthOut: nil) == noErr,
-              let sps, spsSize >= 4,
-              CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: 1,
-            parameterSetPointerOut: &pps, parameterSetSizeOut: &ppsSize,
-            parameterSetCountOut: &ppsCount, nalUnitHeaderLengthOut: nil) == noErr,
-              let pps else { return nil }
-
-        var avcc = Data()
-        avcc.append(0x01)                       // configurationVersion
-        avcc.append(sps[1])                     // AVCProfileIndication
-        avcc.append(sps[2])                     // profile_compatibility
-        avcc.append(sps[3])                     // AVCLevelIndication
-        avcc.append(0xFF)                       // 6 bits reserved + 2 bits lengthSizeMinusOne (4-byte lengths)
-        avcc.append(0xE0 | UInt8(spsCount & 0x1F))
-        avcc.append(contentsOf: withUnsafeBytes(of: UInt16(spsSize).bigEndian, Array.init))
-        avcc.append(sps, count: spsSize)
-        avcc.append(UInt8(ppsCount))
-        avcc.append(contentsOf: withUnsafeBytes(of: UInt16(ppsSize).bigEndian, Array.init))
-        avcc.append(pps, count: ppsSize)
-        return avcc
+              let sps, spsSize >= 4 else { return nil }
+        return String(format: "avc1.%02x%02x%02x", sps[1], sps[2], sps[3])
     }
 
     /// Length-prefixed NALs → Annex-B. On keyframes the SPS/PPS are
     /// prepended so the decoder can resync after a dropped frame.
+    ///
+    /// Uses CMBlockBufferCopyDataBytes: GetDataPointer can fail on a
+    /// non-contiguous block buffer, and the copy is the one Data we
+    /// hand to the socket anyway.
     private static func annexB(from dataBuffer: CMBlockBuffer, isKeyFrame: Bool,
                                format: CMVideoFormatDescription?) -> Data? {
-        var totalLength = 0
-        guard CMBlockBufferGetDataLength(dataBuffer) > 0 else { return nil }
-        var dataPointer: UnsafeMutablePointer<Int8>?
-        var length = 0
-        guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil,
-                                          totalLengthOut: &length, dataPointerOut: &dataPointer) == noErr,
-              let base = dataPointer else { return nil }
-        _ = totalLength
+        let length = CMBlockBufferGetDataLength(dataBuffer)
+        guard length > 0 else { return nil }
+        var bytes = Data(count: length)
+        let copyStatus = bytes.withUnsafeMutableBytes { ptr in
+            CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: length,
+                                       destination: ptr.baseAddress!)
+        }
+        guard copyStatus == noErr else { return nil }
 
         var out = Data()
         if isKeyFrame, let format {
@@ -230,19 +313,14 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         }
         var offset = 0
         while offset + 4 <= length {
-            // Read the 4-byte big-endian length by hand: the NALs are
-            // not 4-byte aligned in general, so rebounding to UInt32
-            // could trap on an unaligned load.
-            // UInt8(bitPattern:) — a plain Int(Int8) would sign-extend
-            // bytes above 0x7F and corrupt the length.
-            let nalLength = (Int(UInt8(bitPattern: base[offset])) << 24)
-                | (Int(UInt8(bitPattern: base[offset + 1])) << 16)
-                | (Int(UInt8(bitPattern: base[offset + 2])) << 8)
-                | Int(UInt8(bitPattern: base[offset + 3]))
+            let nalLength = (Int(bytes[offset]) << 24)
+                | (Int(bytes[offset + 1]) << 16)
+                | (Int(bytes[offset + 2]) << 8)
+                | Int(bytes[offset + 3])
             offset += 4
             guard nalLength > 0, offset + nalLength <= length else { break }
             out.append(contentsOf: [0, 0, 0, 1])
-            out.append(UnsafeRawPointer(base.advanced(by: offset)).assumingMemoryBound(to: UInt8.self), count: nalLength)
+            out.append(bytes[offset ..< offset + nalLength])
             offset += nalLength
         }
         return out.isEmpty ? nil : out
