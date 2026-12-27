@@ -53,7 +53,7 @@ enum InputInjector {
                                   mouseCursorPosition: lastMouse, mouseButton: button) else { return }
         // clickCount 2 = double-click; without this the Mac sees two
         // separate single clicks.
-        event.mouseEventClickState = Int64(max(1, clickCount))
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
         post(event)
     }
 
@@ -62,7 +62,7 @@ enum InputInjector {
         let type: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
         guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
                                   mouseCursorPosition: lastMouse, mouseButton: button) else { return }
-        event.mouseEventClickState = Int64(max(1, clickCount))
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
         post(event)
     }
 
