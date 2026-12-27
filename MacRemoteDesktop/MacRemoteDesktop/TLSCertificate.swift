@@ -33,11 +33,14 @@ enum TLSCertificate {
     /// usable identity could be made / loaded.
     static func parameters(for lanAddress: String) -> NWParameters? {
         guard let identity = loadIdentity(lanAddress: lanAddress) else { return nil }
+        guard let secIdentity = sec_identity_create(identity) else {
+            lastError = "Could not create a TLS identity from the certificate."
+            return nil
+        }
         let tlsOptions = NWProtocolTLS.Options()
         sec_protocol_options_set_local_identity(
             tlsOptions.securityProtocolOptions,
-            sec_identity_create(identity),
-            DispatchQueue.main)
+            secIdentity)
         return NWParameters(tls: tlsOptions)
     }
 
