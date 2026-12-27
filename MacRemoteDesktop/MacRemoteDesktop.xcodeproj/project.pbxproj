@@ -40,7 +40,7 @@
 		A1B2C3D4E5F60030A1B2C3D4 /* TLSCertificate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TLSCertificate.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60031A1B2C3D4 /* RelayClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayClient.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60032A1B2C3D4 /* RelayConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayConfig.swift; sourceTree = "<group>"; };
-		A1B2C3D4E5F6001AA1B2C3D4 /* index.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = ../../web/index.html; sourceTree = "<group>"; };
+		A1B2C3D4E5F6001AA1B2C3D4 /* index.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = ../web/index.html; sourceTree = "<group>"; };
 		A1B2C3D4E5F6001BA1B2C3D4 /* ScreenCaptureKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ScreenCaptureKit.framework; path = System/Library/Frameworks/ScreenCaptureKit.framework; sourceTree = SDKROOT; };
 		A1B2C3D4E5F6001CA1B2C3D4 /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
 		A1B2C3D4E5F6001DA1B2C3D4 /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
