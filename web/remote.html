@@ -10,7 +10,7 @@
      Georgia headings. The video canvas itself stays black. */
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; color: #1c3850; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; overflow: hidden; background-color: #c8edff; background-image: linear-gradient(180deg, #e8f0f5 0, #c8edff 360px); background-repeat: no-repeat; }
-  #screen { display: block; width: 100vw; height: calc(100vh - 34px); object-fit: contain; background: #000; cursor: none; }
+  #screen { display: block; width: 100vw; height: calc(100vh - 34px); object-fit: contain; background: #000; cursor: none; touch-action: none; -webkit-user-select: none; user-select: none; }
   #bar { height: 34px; display: flex; align-items: center; gap: 16px; padding: 0 12px; background: #fff; border-bottom: 1px solid #dbe4ea; color: #52697b; font-variant-numeric: tabular-nums; }
   #bar b { color: #2c6e92; }
   #bar .sep { color: #dbe4ea; }
@@ -37,9 +37,11 @@
   <span>Bitrate <b id="bitrate">—</b></span>
   <span>Decode <b id="dec">—</b></span>
   <button id="fs" type="button">Fullscreen</button>
+  <button id="kb" type="button">Keyboard</button>
   <button id="dc" type="button">Disconnect</button>
 </div>
 
+<input id="kbinput" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" style="position:fixed;bottom:0;left:0;width:1px;height:1px;opacity:0.01;border:0;padding:0;">
 <div id="overlay">
   <div class="card">
     <h1>Mac Remote Desktop</h1>
@@ -357,6 +359,55 @@ canvas.addEventListener('mouseup', e => {
 // still release the button, or the Mac thinks it is held forever.
 window.addEventListener('mouseup', e => releaseButton(e.button));
 window.addEventListener('blur', () => { [...heldButtons].forEach(releaseButton); });
+
+// --- touch (phones/tablets) -------------------------------------------
+// Phones don't send mouse events reliably for taps — without these,
+// tapping the screen does nothing at all. touch-action: none in the
+// CSS above stops the browser turning taps/drags into scroll/zoom.
+let lastTapAt = 0, lastTapX = 0, lastTapY = 0, tapCount = 1;
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  const p = normPos(t);
+  lastMouse = p;
+  const now = Date.now();
+  const near = Math.abs(p.x - lastTapX) < 0.05 && Math.abs(p.y - lastTapY) < 0.05;
+  tapCount = (now - lastTapAt < 350 && near) ? 2 : 1;
+  lastTapAt = now; lastTapX = p.x; lastTapY = p.y;
+  heldButtons.add(0);
+  send({ t: 'md', b: 0, x: p.x, y: p.y, n: tapCount });
+}, { passive: false });
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  lastMouse = normPos(e.changedTouches[0]);
+  if (mouseScheduled) return;
+  mouseScheduled = true;
+  requestAnimationFrame(() => {
+    mouseScheduled = false;
+    if (lastMouse) send({ t: 'mm', x: +lastMouse.x.toFixed(4), y: +lastMouse.y.toFixed(4), d: heldButtons.size ? 1 : 0 });
+  });
+}, { passive: false });
+function touchEnd(e) {
+  e.preventDefault();
+  heldButtons.delete(0);
+  const p = lastMouse || { x: 0.5, y: 0.5 };
+  send({ t: 'mu', b: 0, x: p.x, y: p.y, n: tapCount });
+}
+canvas.addEventListener('touchend', touchEnd, { passive: false });
+canvas.addEventListener('touchcancel', touchEnd, { passive: false });
+
+// --- on-screen keyboard (phones have no physical keyboard) -----------
+$('kb').addEventListener('click', () => $('kbinput').focus());
+$('kbinput').addEventListener('input', e => {
+  const v = e.target.value;
+  e.target.value = '';
+  if (e.inputType && e.inputType.indexOf('delete') === 0) {
+    send({ t: 'sk', c: 51, d: 1, f: 0 });
+    send({ t: 'sk', c: 51, d: 0, f: 0 });
+    return;
+  }
+  for (const ch of v) send({ t: 'kd', k: ch });
+});
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 canvas.addEventListener('wheel', e => {
   send({ t: 'wh', d: Math.sign(e.deltaY) });
@@ -386,6 +437,7 @@ function modBits(e) {
 }
 window.addEventListener('keydown', e => {
   if (!ws || ws.readyState !== WebSocket.OPEN || $('overlay').classList.contains('hidden') === false) return;
+  if (e.target && e.target.id === 'kbinput') return; // the kbinput handler owns phone typing
   const mods = modBits(e);
   // Cmd/Ctrl/Alt + a key is a shortcut, not typing: send it by
   // keycode with the modifiers, or the Mac just gets a plain letter.
@@ -402,6 +454,7 @@ window.addEventListener('keydown', e => {
 });
 window.addEventListener('keyup', e => {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (e.target && e.target.id === 'kbinput') return;
   const mods = modBits(e);
   if ((mods & 14) !== 0 && CODE_KEYCODES[e.code] !== undefined) {
     send({ t: 'kc', c: CODE_KEYCODES[e.code], d: 0, f: mods });
