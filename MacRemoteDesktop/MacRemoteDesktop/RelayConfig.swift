@@ -16,11 +16,11 @@ import Foundation
 /// to fill in — it needs the same wss:// URL to connect to.
 enum RelayConfig {
     /// WebSocket URL of the deployed Cloudflare Worker relay.
-    static let relayWebSocketURLString = ""
+    static let relayWebSocketURLString = "wss://mac-remote-relay.luke48061.workers.dev/ws"
 
     /// Public URL of the hosted remote client (Cloudflare Pages).
     /// Shown in the host window so Luke can send it to Charlotte.
-    static let publicClientURLString = ""
+    static let publicClientURLString = "https://mac-remote-desktop.pages.dev/remote.html"
 
     static var relayURL: URL? {
         relayWebSocketURLString.isEmpty ? nil : URL(string: relayWebSocketURLString)
