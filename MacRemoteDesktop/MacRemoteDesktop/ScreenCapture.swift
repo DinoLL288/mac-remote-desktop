@@ -222,11 +222,11 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
                              value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
-                             value: AdaptiveController.ladder[0])
+                             value: NSNumber(value: AdaptiveController.ladder[0]))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                             value: Self.maxFPS * 2)   // keyframe every ~2 s
+                             value: NSNumber(value: Self.maxFPS * 2))   // keyframe every ~2 s
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-                             value: 2.0)
+                             value: NSNumber(value: 2.0))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering,
                              value: kCFBooleanFalse)    // B-frames add latency
         VTCompressionSessionPrepareToEncodeFrames(session)
@@ -238,7 +238,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
     func setBitrate(_ bitsPerSecond: Int) {
         guard let session = compressionSession else { return }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
-                             value: bitsPerSecond)
+                             value: NSNumber(value: bitsPerSecond))
     }
 
     /// VideoToolbox callback → serial output queue, so config and
